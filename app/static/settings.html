@@ -230,6 +230,14 @@
           <div class="field__ctl"><input type="number" id="w-av1an_workers" min="0" max="128"></div>
           <p class="field__help">0 = 自动，按核数分。只对 engine=av1an 有效。</p>
         </div>
+        <div class="field" id="f-prefetch_next">
+          <label class="field__label" for="w-prefetch_next">提前准备下一集 <code class="field__key">prefetch_next</code></label>
+          <div class="field__ctl"><select id="w-prefetch_next">
+            <option value="true">开（推荐）</option>
+            <option value="false">关</option>
+          </select></div>
+          <p class="field__help">当前集进入编码阶段后，提前做下一集的 RPU 提取、噪点分析和切镜头（要降噪的集不提前切镜头）。只在并行任务数为 1 时生效，4K 每集约省 10–16 分钟。</p>
+        </div>
       </div>
       <div class="btnrow">
         <button type="submit" class="btn">保存并行设置</button>

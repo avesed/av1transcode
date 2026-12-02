@@ -20,6 +20,8 @@ workers:
   concurrency: 1             # parallel transcode jobs (each uses av1an multi-worker)
   av1an_workers: 0           # av1an internal chunk workers (0 = auto)
   max_retries: 2
+  prefetch_next: true        # 只有 1 个并行任务时：当前集进入编码阶段后，提前做下一集的 RPU 提取、
+                             # 噪点分析和切镜头(要降噪的集不提前切镜头)。4K 每集省 10-16 分钟
 
 watcher:
   enabled: false           # 默认关闭自动入队；仅转码用户手动提交的文件/目录

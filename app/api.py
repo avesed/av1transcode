@@ -203,6 +203,7 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
         return {
             "concurrency": settings.workers.concurrency,
             "av1an_workers": settings.workers.av1an_workers,
+            "prefetch_next": settings.workers.prefetch_next,
             "active_worker_count": manager.worker_count(),
         }
 
@@ -215,18 +216,22 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
             raise HTTPException(422, "concurrency must be >= 1")
         if av1an_workers < 0:
             raise HTTPException(422, "av1an_workers must be >= 0")
+        prefetch_next = body.get("prefetch_next", settings.workers.prefetch_next)
+        if not isinstance(prefetch_next, bool):
+            raise HTTPException(422, "prefetch_next must be true or false")
         # persist (merge keeps delete_source intact)
         config.save_user_settings(settings, {"workers": {
-            "concurrency": concurrency, "av1an_workers": av1an_workers,
+            "concurrency": concurrency, "av1an_workers": av1an_workers, "prefetch_next": prefetch_next,
         }})
         # apply live
         settings.workers.concurrency = concurrency
         settings.workers.av1an_workers = av1an_workers
+        settings.workers.prefetch_next = prefetch_next
         manager.set_concurrency(concurrency)
         logger.info("Updated workers: {}", {"concurrency": concurrency,
-                                            "av1an_workers": av1an_workers})
+                                            "av1an_workers": av1an_workers, "prefetch_next": prefetch_next})
         return {"ok": True, "workers": {
-            "concurrency": concurrency, "av1an_workers": av1an_workers}}
+            "concurrency": concurrency, "av1an_workers": av1an_workers, "prefetch_next": prefetch_next}}
 
     # ---------- optimizer engine settings ----------
     @router.get("/settings/optimizer")

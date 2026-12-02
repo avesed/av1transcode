@@ -219,6 +219,7 @@
   <li><code>concurrency</code>（并行任务数，默认 1）：同时转码几个文件。增大后多个任务同时进行，会显著提高 CPU/内存占用。</li>
   <li><code>av1an_workers</code>（任务内切片并行，默认 0）：每个任务内部 av1an 用多少线程并行编码切片；0 = 自动（av1an 按 CPU 核数分配）。只对 <code>engine=av1an</code> 的任务生效，每个任务开始时读一次；optimizer 引擎不看它，它的并行由 <a href="#p-probe_workers"><code>probe_workers</code></a> / <a href="#p-encode_workers"><code>encode_workers</code></a> 决定（0 都是按容器的 cgroup 预算自动算）。</li>
 </ul>
+<p><code>prefetch_next</code>（提前准备下一集，默认开）：只有 1 个并行任务时生效。当前集进入编码阶段（CPU 跑满、显卡空着）后，后台替队列里的下一集先做 RPU 提取、grain_auto 的噪点分析和切镜头，结果放在工作目录的 <code>prefetch/</code> 里，下一集开始时直接取用；没对上（源文件变了、设置变了、显卡状态不同导致切镜头命令不同）就照常自己再做一遍。要降噪的集不提前切镜头：它的镜头是在降噪后的中间文件上切的。4K 每集约省 10–16 分钟。</p>
 <p>各取值对资源占用的影响：<code>concurrency × av1an_workers</code> 约等于 av1an 引擎峰值同时运行的编码进程数。减小并发数即时生效：已排队的任务不受影响，当前任务完成后对应的 worker 会自动退出。</p>
 <p>已知问题：同一次运行里减小过并发数、再调大时，新开的 worker 会立刻退出，设置页的「运行中的 worker」停在减小后的数目，日志却照样写 <code>Grew worker pool to N</code>。绕过办法：先按「运行中的 worker」当前的数目保存一次，再保存想要的值；或者等队列空了重启（新值已经存盘）。</p>
 </section>
@@ -1065,7 +1066,7 @@
 <div class="def" id="c-dirs-presets_file">
   <h3 class="def__name"><code>presets_file / settings_file</code></h3>
   <p class="def__dflt">配置段 <code>dirs</code> · 默认 <code>data/presets.json</code> / <code>data/settings.json</code>（随附 config.yaml：<code>/data/presets.json</code> / <code>/data/settings.json</code>）</p>
-  <div class="def__body"><p>网页端保存的预设 / 设置的持久化文件。<code>settings_file</code> 里存并行数（<code>concurrency</code>、<code>av1an_workers</code>）、<code>delete_source</code>、<code>carry_subtitles</code>、与 config.yaml 不同的优化器参数和 <code>vulkan_device</code>；启动时这些值盖在 config.yaml 和环境变量之上。</p></div>
+  <div class="def__body"><p>网页端保存的预设 / 设置的持久化文件。<code>settings_file</code> 里存并行数（<code>concurrency</code>、<code>av1an_workers</code>、<code>prefetch_next</code>）、<code>delete_source</code>、<code>carry_subtitles</code>、与 config.yaml 不同的优化器参数和 <code>vulkan_device</code>；启动时这些值盖在 config.yaml 和环境变量之上。</p></div>
 </div>
 <div class="def" id="c-workers-concurrency">
   <h3 class="def__name"><code>concurrency</code></h3>
@@ -1077,6 +1078,12 @@
   <h3 class="def__name"><code>av1an_workers</code></h3>
   <p class="def__dflt">配置段 <code>workers</code> · 默认 0</p>
   <div class="def__body"><p>av1an 内部 chunk 并行数，0 = 自动。只对 <code>engine=av1an</code> 的作业有用。</p>
+    <p class="def__foot"><a class="def__link" href="/static/settings.html#sec-workers">去设置页 ›</a></p></div>
+</div>
+<div class="def" id="c-workers-prefetch_next">
+  <h3 class="def__name"><code>prefetch_next</code></h3>
+  <p class="def__dflt">配置段 <code>workers</code> · 默认 <code>true</code></p>
+  <div class="def__body"><p>当前集编码时，提前做下一集的 RPU 提取、噪点分析和切镜头（见上面「并行处理」）。只在 <code>concurrency</code> 为 1 时生效。下一集开始时如果提前准备还没做完，会等它做完再继续。</p>
     <p class="def__foot"><a class="def__link" href="/static/settings.html#sec-workers">去设置页 ›</a></p></div>
 </div>
 <div class="def" id="c-workers-max_retries">

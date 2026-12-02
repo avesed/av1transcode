@@ -8,7 +8,7 @@ from typing import Callable, List, Optional
 from loguru import logger
 
 from app import analyzer as analyzer_mod
-from app import db, decisions, sidecars
+from app import db, decisions, prefetch, sidecars
 from app.config import Settings
 from app.transcoder import run_full_transcode
 
@@ -26,6 +26,8 @@ class TranscodeManager:
         self._cancel: set[str] = set()
         self._shrink_to: Optional[int] = None
         self.on_event: Optional[Callable[[str, str], None]] = None
+        # the next job's first steps, run while the current one encodes (app/prefetch.py)
+        self._prefetch = prefetch.Prefetcher(settings, store)
 
     # ---------------- control ----------------
     def start(self) -> None:
@@ -34,6 +36,7 @@ class TranscodeManager:
                 return
             self._running = True
         n = max(1, self.settings.workers.concurrency)
+        prefetch.clear(self.settings)   # a result never outlives the run (the code, the settings) that made it
         recovered = self.store.reset_interrupted()
         if recovered:
             logger.info("Recovered {} job(s) stuck in running/analyzing -> pending", recovered)
@@ -54,6 +57,7 @@ class TranscodeManager:
         with self._condition:
             self._running = False
             self._condition.notify_all()
+        self._prefetch.stop()
         for t in self._threads:
             t.join(timeout=5)
         logger.info("Transcode workers stopped")
@@ -279,6 +283,10 @@ class TranscodeManager:
 
             def stage_cb(stage: str) -> None:
                 self.store.set_stage(jid, stage)
+                if stage == "encoding":
+                    # the encode phase holds every core and leaves the card idle: the next job's RPU,
+                    # grain analysis and scene detection go ahead now (app/prefetch.py)
+                    self._prefetch.kick(jid)
 
             # A cancel from this process lands in self._cancel. One from
             # another process (cli cancel) can only reach this one through the
@@ -301,6 +309,8 @@ class TranscodeManager:
                     return True
                 return False
 
+            # the job before this one may still be getting it ready
+            prefetch.wait(source, cancel_flag)
             run_full_transcode(
                 self.settings, info, plan, source, out, log_path,
                 progress_cb=progress_cb, cancel_flag=cancel_flag, stage_cb=stage_cb,

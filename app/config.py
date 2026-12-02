@@ -37,6 +37,9 @@ class Workers(BaseModel):
     av1an_workers: int = 0
     # Max retries on failure
     max_retries: int = 2
+    # With one worker: while a job encodes, run the next pending job's RPU extraction, grain_auto analysis and
+    # scene detection (app/prefetch.py) - 10-16 min per 4K episode that otherwise ran with the CPU idle
+    prefetch_next: bool = True
 
 
 class Watcher(BaseModel):
@@ -1092,6 +1095,8 @@ def load_settings(config_path: Optional[Path] = None) -> Settings:
             settings.workers.av1an_workers = max(0, int(user_workers["av1an_workers"]))
         except (TypeError, ValueError):
             pass
+    if isinstance(user_workers.get("prefetch_next"), bool):
+        settings.workers.prefetch_next = user_workers["prefetch_next"]
     if "delete_source" in usettings and isinstance(usettings["delete_source"], bool):
         settings.transcode.delete_source = usettings["delete_source"]
     if "carry_subtitles" in usettings and isinstance(usettings["carry_subtitles"], bool):

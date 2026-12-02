@@ -182,6 +182,27 @@ def test_forced_denoises_what_the_analysis_calls_off(settings, service, holey_so
     assert [k["kind"] for k in s.calls] == ["analyse", "denoise"]
 
 
+def test_an_analysis_done_ahead_is_not_asked_for_again(settings, service, holey_source):
+    """The prefetch (app/prefetch.py) analysed the source while the job before it encoded: prepare() takes that
+    decision instead of asking the service a second time - once, then it asks again."""
+    s = service(on=True)
+    assert grain.analyse_ahead(settings, False, holey_source, None)["on"] is True
+    out, ctx = grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, [])
+    assert ctx is not None and out != holey_source
+    assert [k["kind"] for k in s.calls] == ["analyse", "denoise"]
+    grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, [])
+    assert [k["kind"] for k in s.calls] == ["analyse", "denoise", "analyse", "denoise"]
+
+
+def test_an_analysis_ahead_for_a_p5_source_is_keyed_by_its_rpu_request(settings, service, holey_source):
+    """What the service was asked decides what the answer means: an analysis of the raw base layer is no answer for
+    a read with the RPU applied."""
+    s = service(on=False)
+    grain.analyse_ahead(settings, False, holey_source, None)
+    grain.prepare(settings, _info(holey_source), _video(), True, holey_source, settings.dirs.work, [])
+    assert [k["kind"] for k in s.calls] == ["analyse", "analyse"] and "dovi" in s.calls[1]
+
+
 def test_an_unreachable_service_degrades_to_the_plain_encode(settings, holey_source):
     settings.transcode.grain.url = "http://127.0.0.1:9"
     out, ctx = grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, [])

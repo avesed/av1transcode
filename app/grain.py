@@ -65,6 +65,38 @@ def _dovi_params(settings: Settings, p5: bool) -> dict:
     return {"dovi": {"vulkan_device": (settings.transcode.dovi.vulkan_device or "").strip()}}
 
 
+def _analyse_params(settings: Settings, p5: bool, source: Path) -> dict:
+    """The analysis request for source - what prepare() sends, and what keys a prefetched result."""
+    return {"source": str(source), **_dovi_params(settings, p5)}
+
+
+def _analysis_key(source: Path, params: dict) -> Optional[str]:
+    from app import prefetch
+
+    return prefetch.key(source, "grain_analyse", params)
+
+
+def analyse_ahead(settings: Settings, p5: bool, source: Path, log_path: Optional[Path],
+                  cancel_flag: Optional[Callable[[], bool]] = None) -> Optional[dict]:
+    """grain_auto's analysis of source, run by the prefetch while the job before encodes (app/prefetch.py). The
+    result is stored for prepare() and returned; None when it could not be had - prepare() then asks the service
+    itself, and says why if it fails there too."""
+    from app import prefetch  # the prefetch imports this module lazily as well
+
+    cfg = settings.transcode.grain
+    params = _analyse_params(settings, p5, source)
+    try:
+        dec = GrainService(cfg.url, cfg.timeout_hours * 3600, log_path=log_path).run("analyse", params, None,
+                                                                                     cancel_flag)
+    except GrainError as e:
+        logger.info("prefetch: grain analysis of {} not done ahead: {}", source.name, e)
+        return None
+    if not _dovi_confirmed(dec, {k: v for k, v in params.items() if k == "dovi"}):
+        return None
+    prefetch.put_json(settings, "grain_analyse", _analysis_key(source, params), dec)
+    return dec
+
+
 def _dovi_confirmed(result: dict, dovi: dict) -> bool:
     """Whether a step that was asked to apply the RPU says it did. A service from before P5 support ignores the
     parameter and works on the raw base layer; its denoised intermediate would then go to the engine as HDR10."""
@@ -397,13 +429,20 @@ def prepare(settings: Settings, info: MediaInfo, video: VideoParams, p5: bool, e
             progress_cb(round(p * 100, 1), None)
 
     stage("grain_analyse")
-    try:
-        dec = svc.run("analyse", {"source": str(encode_input), **dovi}, prog, cancel_flag)
-    except GrainError as e:
-        if cancel_flag is not None and cancel_flag():
-            raise
-        jlog.say("WARNING", "grain_auto: analysis failed, encoding {} as it is: {}", info.path.name, e)
-        return encode_input, None
+    from app import prefetch  # analysed while the job before this one encoded, when it was
+
+    params = _analyse_params(settings, p5, encode_input)
+    dec = prefetch.take_json(settings, "grain_analyse", _analysis_key(encode_input, params))
+    if dec is not None:
+        jlog.say("INFO", "grain_auto: {} was analysed ahead, while the previous job encoded", info.path.name)
+    else:
+        try:
+            dec = svc.run("analyse", params, prog, cancel_flag)
+        except GrainError as e:
+            if cancel_flag is not None and cancel_flag():
+                raise
+            jlog.say("WARNING", "grain_auto: analysis failed, encoding {} as it is: {}", info.path.name, e)
+            return encode_input, None
     if not _dovi_confirmed(dec, dovi):
         jlog.say("WARNING", "grain_auto: the grain service does not apply Dolby Vision RPUs (an image from before "
                  "P5 support); encoding the P5 source {} without grain_auto", info.path.name)

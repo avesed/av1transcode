@@ -455,7 +455,14 @@ def run_full_transcode(
             tmp_files.append(rpu_file)
         rpu_ok = False
         if rpu_file is not None:
-            rpu_ok = dovi.extract_rpu(settings, source, rpu_file, info.dovi.profile)
+            from app import prefetch  # extracted while the job before this one encoded, when it was
+
+            rpu_ok = prefetch.take_rpu(settings, source, info.dovi.profile, rpu_file)
+            if rpu_ok:
+                logger.info("RPU of {} extracted ahead, while the previous job encoded -> {}",
+                            source.name, rpu_file)
+            else:
+                rpu_ok = dovi.extract_rpu(settings, source, rpu_file, info.dovi.profile)
             if not rpu_ok:
                 logger.warning("RPU extraction failed for {}, continuing without it", source)
         if p5_meta:

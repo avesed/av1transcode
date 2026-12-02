@@ -531,6 +531,24 @@ def run_shot_transcode(
                      tuple(e - s for s, e in enc.final_shots))
 
 
+def scdet_ahead(settings: Settings, info: MediaInfo, plan: TranscodePlan, source: Path,
+                cancel_flag: Optional[Callable[[], bool]] = None) -> bool:
+    """The scdet pass of a job that has not started yet, for app/prefetch.py: a ShotEncoder of its own, in a
+    scratch directory, runs it and stores the result where the job's detect_shots looks first."""
+    from app import prefetch
+
+    scratch = prefetch.cache_dir(settings) / f"scdet_{time.time_ns()}"
+    scratch.mkdir(parents=True, exist_ok=True)
+    enc = None
+    try:
+        enc = ShotEncoder(settings, info, plan, source, scratch / "unused.mkv", scratch, cancel_flag=cancel_flag)
+        return enc.scdet_ahead()
+    finally:
+        if enc is not None:
+            enc.close()
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def _render_nodes() -> List[str]:
     """The DRM render nodes this process can see, in name order."""
     return sorted(glob.glob("/dev/dri/renderD*"))
@@ -2155,7 +2173,10 @@ class ShotEncoder:
         """
         scores: List[float] = []
         cmds = self._scdet_cmds()
-        for i, (label, args) in enumerate(cmds):
+        ahead = self._scdet_from_prefetch(cmds)
+        if ahead is not None:
+            scores = ahead
+        for i, (label, args) in enumerate(cmds if ahead is None else []):
             last = i == len(cmds) - 1
             try:
                 scores = self._run_scdet(args)
@@ -2179,6 +2200,55 @@ class ShotEncoder:
                       f"{len(self._cuts_from_scores(scores))} on the threshold alone")
         bounds = [0] + cuts + [len(scores)]
         return [(a, b) for a, b in zip(bounds, bounds[1:]) if b > a]
+
+    def _scdet_key(self, cmds: List[Tuple[str, List[str]]]) -> Optional[str]:
+        """The prefetch key of a scdet pass: the source, and every command line it would try in order (the
+        scale, the hardware path or not, the filters - whatever changes the scores)."""
+        from app import prefetch  # local import: prefetch reaches back into this module
+
+        return prefetch.key(self.source, "scdet", [args for _, args in cmds])
+
+    def _scdet_from_prefetch(self, cmds: List[Tuple[str, List[str]]]) -> Optional[List[float]]:
+        """The scores of a scdet pass the prefetch ran while the job before this one encoded (see scdet_ahead),
+        with the timeline it read (_frame_pts, _frame_mafd); None when there is none for exactly these commands."""
+        from app import prefetch
+
+        got = prefetch.take_json(self.settings, "scdet", self._scdet_key(cmds))
+        try:
+            scores = [float(x) for x in got["scores"]]
+            pts = [float(x) for x in got["pts"]]
+            mafd = [float(x) for x in got["mafd"]]
+        except (TypeError, KeyError, ValueError):
+            return None
+        if not scores or len(pts) != len(scores) or len(mafd) != len(scores):
+            return None
+        self._frame_pts, self._frame_mafd = pts, mafd
+        self._log(f"scdet: {len(scores)} frames read ahead ({got.get('label')}) while the previous job encoded")
+        logger.info("optimizer: scene detection of {} was done ahead ({} frames, {})",
+                    self.source.name, len(scores), got.get("label"))
+        return scores
+
+    def scdet_ahead(self) -> bool:
+        """Run this job's scdet pass now and leave the result for its own detect_shots (the prefetch, see
+        app/prefetch.py). The same commands, in the same order, as _detect_shots_scdet."""
+        from app import prefetch
+
+        cmds = self._scdet_cmds()
+        for label, args in cmds:
+            try:
+                scores = self._run_scdet(args)
+            except TranscodeError as e:
+                if self.cancel_flag and self.cancel_flag():
+                    return False
+                logger.info("prefetch: {} scene detection of {} unavailable ({})", label, self.source.name,
+                            str(e).splitlines()[0])
+                continue
+            if scores:
+                prefetch.put_json(self.settings, "scdet", self._scdet_key(cmds),
+                                  {"label": label, "scores": scores, "pts": self._frame_pts,
+                                   "mafd": self._frame_mafd})
+                return True
+        return False
 
     def _detect_shots_pyscenedetect(self) -> List[Shot]:
         try:

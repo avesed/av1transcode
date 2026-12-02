@@ -273,6 +273,13 @@ class JobStore:
             self._conn.commit()
             return jid if cur.rowcount == 1 else None
 
+    def peek_pending(self) -> Optional[Dict[str, Any]]:
+        """The job next_pending would claim, without claiming it (the prefetch looks ahead with it)."""
+        with self._cursor() as cur:
+            cur.execute("SELECT * FROM jobs WHERE status=? ORDER BY created_at ASC LIMIT 1", (PENDING,))
+            row = cur.fetchone()
+            return dict(row) if row else None
+
     def count_by_status(self) -> Dict[str, int]:
         out = {s: 0 for s in ("pending", "analyzing", "running", "done", "failed", "skipped", "cancelled")}
         with self._cursor() as cur:
