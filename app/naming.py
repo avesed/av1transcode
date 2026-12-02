@@ -22,8 +22,10 @@ _END = r"(?![A-Za-z0-9])"
 _CODEC = re.compile(_START + r"(?:[hx]\.?26[45]|avc|hevc|mpeg-?2|vc-?1|vp9|xvid|divx)" + _END, re.I)
 _RESOLUTION = re.compile(_START + r"\d{3,4}[pi]" + _END, re.I)
 # A run of dynamic-range tokens: Sonarr's "DV.HDR10", "DV.HDR10Plus", "DV.HLG",
-# "DV.SDR", "HDR10Plus", and the scene "DV.HDR10+", "DoVi", "DV-HDR".
-_DR = r"(?:dv|dovi|hdr10(?:\+|plus)|hdr10|hdr|hlg|pq|sdr)"
+# "DV.SDR", "HDR10Plus", and the scene "DV.HDR10+", "DoVi", "DV-HDR", "DV.P5"
+# (a Dolby Vision profile only ever goes with the DV it qualifies: a run
+# without DV is never rewritten, and "DDP5.1" is no token of its own).
+_DR = r"(?:dv|dovi|hdr10(?:\+|plus)|hdr10|hdr|hlg|pq|sdr|p[45789](?:\.[0-9])?)"
 _DR_RUN = re.compile(_START + _DR + r"(?:[ ._-]" + _DR + r")*" + r"(?![A-Za-z0-9+])", re.I)
 # What the output cannot be, so a run naming one of these is rewritten.
 _NOT_KEPT = re.compile(r"(?i)^(?:dv|dovi|hdr10(?:\+|plus))$")

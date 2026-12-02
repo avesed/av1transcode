@@ -176,6 +176,12 @@ def test_saved_rpu_is_not_named_bin(settings):
     # scene names
     ("Show.S01E01.2160p.WEB-DL.DDP5.1.DV.HDR10+.H.265-GRP", "HDR10", "Show.S01E01.2160p.WEB-DL.DDP5.1.HDR10.AV1-GRP"),
     ("Movie.2020.1080p.BluRay.HEVC.x265.10bit-GRP", "", "Movie.2020.1080p.BluRay.AV1.10bit-GRP"),
+    # a Dolby Vision profile goes with its DV; on its own it is left alone
+    ("Alien.Earth.S01E01.2160p.DSNP.WEB-DL.DV.P5.DDP5.1.H265-GRP", "HDR10",
+     "Alien.Earth.S01E01.2160p.DSNP.WEB-DL.HDR10.DDP5.1.AV1-GRP"),
+    ("Show.S01E01.2160p.UHD.BluRay.DoVi.P7.HDR10.x265-GRP", "HDR10", "Show.S01E01.2160p.UHD.BluRay.HDR10.AV1-GRP"),
+    ("Show.S01E01.2160p.WEB-DL.DV.P8.1.HDR10.H.265-GRP", "HDR10", "Show.S01E01.2160p.WEB-DL.HDR10.AV1-GRP"),
+    ("Show.S01E01.2160p.WEB-DL.P5.H.265-GRP", "HDR10", "Show.S01E01.2160p.WEB-DL.P5.AV1-GRP"),
     # nothing before the resolution is touched: titles keep their words
     ("Show.S01E01.The.DV.Tape.2160p.h265.DV", "HDR10", "Show.S01E01.The.DV.Tape.2160p.AV1.HDR10"),
 ])

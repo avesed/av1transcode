@@ -515,6 +515,8 @@ def run_full_transcode(
         if grain_ctx is not None and plan.p5:
             # the denoised intermediate was built from the converted picture
             plan.rpu_applied = True
+            logger.info("P5: the denoised intermediate already has the RPU applied; "
+                        "the engine reads it as HDR10")
 
     # --- av1an encode ---
     tempdir = work_dir / f"av1an_{time.time_ns()}"
