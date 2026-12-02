@@ -95,13 +95,22 @@ def main():
         g = M["th"].get("link", 0.0)
         v = v if abs(g) < 1e-3 else (10 ** (g * v) - 1) / g
         return float(M["ab"][0] + M["ab"][1] * v[0])
+    def window_level(hists, motion):
+        """a window's own level, None when it has nothing to measure: a black window (a fade, a title card) leaves
+        the model's histograms empty, and evaluating that raised IndexError - one black sample of the episode then
+        failed the whole analysis, and grain_auto with it (the first 120 s of Alien: Earth S01E01, 2026-12-02)"""
+        try:
+            return round(level(hists, motion), 2)
+        except (IndexError, ValueError):
+            return None
     if acc is None:
         raise SystemExit("no decodable sample windows")
     mot_all = float(np.mean([m for _, _, m in per_window]))
     phys = level(acc, mot_all)
     out = {"video": A.video, "level": round(phys, 2), "motion": round(mot_all, 2), "ppd": disp["ppd"], "black": disp["Lb"],
            "sdr_white": disp["sdr_white"], "windows": len(per_window), "seconds": round(time.time() - t0, 1),
-           "per_window": [{"t": round(t, 2), "level": round(level(hh, mm), 2), "motion": round(mm, 2)} for t, hh, mm in per_window]}
+           "per_window": [{"t": round(t, 2), "level": window_level(hh, mm), "motion": round(mm, 2)}
+                          for t, hh, mm in per_window]}
     if A.stack:
         cf, emb = sf.result()
         rc = float(S["cnnf_b0"] + ((cf - S["cnnf_mean"]) / S["cnnf_std"]) @ S["cnnf_w"])
@@ -110,8 +119,8 @@ def main():
         out["level_phys"] = out["level"]
         out["level"] = round(float(b[0] + b[1] * phys + b[2] * rc + b[3] * ra), 2)
         out["stack_parts"] = {"phys": round(phys, 2), "cnn_head": round(rc, 2), "arniqa_head": round(ra, 2)}
-    lv = np.array([p["level"] for p in out["per_window"]])
-    out["window_p10_p50_p90"] = [round(float(x), 2) for x in np.percentile(lv, [10, 50, 90])]
+    lv = np.array([p["level"] for p in out["per_window"] if p["level"] is not None])
+    out["window_p10_p50_p90"] = [round(float(x), 2) for x in np.percentile(lv, [10, 50, 90])] if lv.size else None
     out["level_on_scale"] = round(float(np.clip(out["level"], 1, 50)), 2)     # the owner's scale ends at 1 and 50
     print(json.dumps({k: v for k, v in out.items() if k != "per_window"}))
     if A.json:
