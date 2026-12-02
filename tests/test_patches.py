@@ -19,6 +19,7 @@ APPLY_ORDER = [
     "ffmpeg-n9.0.1-keep-decoder-until-cleanup.patch",
     KEEP_GRAPH,
     HEVC_KEEP,
+    "ffmpeg-n9.0.1-vulkan-download-via-gpu-copy.patch",
 ]
 # built file the Dockerfile greps -> (source the hunk is in, its marker), per patch
 BUILD_MARKERS = {
