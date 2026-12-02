@@ -67,6 +67,91 @@ def test_dv_p5_plan(settings):
     assert plan.output_path.name == "p5.av1.mkv"
 
 
+def test_a_p5_plan_is_hdr10_before_its_rpu_is_read(settings):
+    """A P5 stream says nothing about itself outside the RPU: no transfer, no
+    SEI (the DSNP WEB-DL of Alien: Earth reports a full colour range and
+    nothing else), so is_hdr is False. What it becomes is HDR10 all the same,
+    and it carries the configured defaults until the transcode reads the
+    RPU's own values."""
+    info = MediaInfo(path=Path("/tmp/Alien.Earth.S01E01.2160p.DSNP.WEB-DL.DV.H265-GRP.mp4"))
+    info.video_codec = "hevc"
+    info.color.range = "pc"
+    info.dovi = DolbyVisionInfo(present=True, profile=5, rpu_present=True)
+    plan = decide_action(settings, info)
+    assert plan.p5 and not info.is_hdr
+    assert (plan.color_primaries, plan.color_trc, plan.color_range) == ("bt2020", "smpte2084", "tv")
+    assert plan.master_display == settings.transcode.hdr.default_master_display
+    assert plan.max_cll == settings.transcode.hdr.default_max_cll
+    assert ".HDR10." in plan.output_path.name
+
+
+# `dovi_tool info --summary` of the first ten minutes of Alien: Earth S01E01 (DSNP, profile 5)
+_ALIEN_SUMMARY = """Parsing RPU file...
+
+Summary:
+  Frames: 14402
+  Profile: 5
+  DM version: 2 (CM v4.0)
+  Scene/shot count: 194
+  RPU mastering display: 0.0001/1000 nits
+  RPU content light level (L1): MaxCLL: 1000.60 nits, MaxFALL: 60.08 nits
+  L6 metadata: Mastering display: 0.0001/1000 nits. MaxCLL: 0 nits, MaxFALL: 0 nits
+  L5 offsets: top=276, bottom=276, left=0, right=0
+  L2 trims: 100 nits, 600 nits, 1000 nits
+  L8 trims: 100 nits
+  L9 MDP: BT.2020
+"""
+
+
+def test_p5_hdr10_metadata_comes_from_the_rpu_summary():
+    """L6's display, L9's primaries; L6 left MaxCLL / MaxFALL at 0, so they are
+    measured from L1 over the RPU."""
+    from app import dovi
+    meta = dovi.parse_rpu_summary(_ALIEN_SUMMARY)
+    assert meta.master_display == "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,1)"
+    assert meta.max_cll == "1001,60"
+    assert meta.sources == "luminance L6, primaries L9 BT.2020, MaxCLL/MaxFALL L1"
+
+
+def test_p5_hdr10_metadata_takes_the_authored_l6_and_the_majority_l9():
+    from app import dovi
+    meta = dovi.parse_rpu_summary("""Summary:
+  RPU mastering display: 0.0050/1000 nits, 0.0050/4000 nits
+  RPU content light level (L1): MaxCLL: 3500.00 nits, MaxFALL: 400.00 nits
+  L6 metadata
+    Mastering display: 0.0050/1000 nits. MaxCLL: 900 nits, MaxFALL: 200 nits
+    Mastering display: 0.0050/4000 nits. MaxCLL: 3000 nits, MaxFALL: 350 nits
+  L5 offsets: top=0, bottom=0, left=0, right=0
+  L9 MDP: BT.2020 (10), DCI-P3 D65 (900)
+""")
+    assert meta.master_display == "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(40000000,50)"
+    assert meta.max_cll == "3000,350"
+
+
+def test_a_cm_v29_rpu_falls_back_to_its_source_range_and_p3():
+    """CM v2.9 RPUs have no L6 or L9: the display range every RPU carries, and
+    P3 D65. An L1 that measured nothing leaves MaxCLL to the defaults."""
+    from app import dovi
+    meta = dovi.parse_rpu_summary("""Summary:
+  RPU mastering display: 0.0050/4000 nits
+  RPU content light level (L1): MaxCLL: 0.00 nits, MaxFALL: 0.00 nits
+  L5 offsets: top=0, bottom=0, left=0, right=0
+""")
+    assert meta.master_display == "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(40000000,50)"
+    assert meta.max_cll is None
+    assert dovi.parse_rpu_summary("Summary:\n  Frames: 0\n") is None
+
+
+def test_the_rpus_hdr10_metadata_in_svt_av1s_spelling():
+    from app import dovi
+    meta = dovi.parse_rpu_summary(_ALIEN_SUMMARY)
+    assert dovi.svt_hdr_params(meta.master_display, meta.max_cll) == {
+        "mastering-display": "G(0.1700,0.7970)B(0.1310,0.0460)R(0.7080,0.2920)WP(0.3127,0.3290)"
+                             "L(1000.0000,0.0001)",
+        "content-light": "1001,60"}
+    assert dovi.svt_hdr_params(None, None) == {}
+
+
 def test_saved_rpu_is_not_named_bin(settings):
     """Sonarr/Radarr count .bin as a video extension and imported an
     `S01E01.rpu.bin` as the episode."""
@@ -972,6 +1057,60 @@ def test_run_full_transcode_drops_an_output_that_fails_verification(
         transcoder.run_full_transcode(settings, info, plan, src, out)
     assert not out.exists()
     assert list(settings.dirs.work.iterdir()) == []
+
+
+def test_a_p5_job_reads_its_hdr10_metadata_from_the_rpu(settings, monkeypatch, tmp_path):
+    """Read even when the RPU is not being kept: it is the only place a P5
+    source has its HDR10 metadata. The engine and the container both get it
+    from the plan; the RPU read for it goes with the job's other work files."""
+    from app import dovi, optimizer, transcoder
+
+    info, plan, src, out = _full_transcode_fixture(settings, tmp_path)
+    info.dovi = DolbyVisionInfo(present=True, profile=5, rpu_present=True)
+    plan.dovi_present, plan.p5, plan.rpu_path = True, True, None
+    seen = {}
+
+    def extract(_s, _source, dest, _profile):
+        dest.write_bytes(b"rpu")
+        seen["rpu"] = dest
+        return True
+
+    def encode(_s, _i, p, _src, output, _tempdir, **_kw):
+        seen["plan"] = (p.master_display, p.max_cll)
+        Path(output).write_bytes(b"good output")
+
+    monkeypatch.setattr(dovi, "extract_rpu", extract)
+    monkeypatch.setattr(dovi, "rpu_hdr10_metadata",
+                        lambda _s, rpu: dovi.parse_rpu_summary(_ALIEN_SUMMARY) if rpu.exists() else None)
+    monkeypatch.setattr(optimizer, "run_shot_transcode", encode)
+    monkeypatch.setattr(transcoder, "analyze", lambda _s, _p: _out_info(out))
+    transcoder.run_full_transcode(settings, info, plan, src, out)
+    assert seen["rpu"].parent == settings.dirs.work
+    assert seen["plan"] == ("G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,1)",
+                            "1001,60")
+    assert list(settings.dirs.work.iterdir()) == []
+
+
+def test_a_p5_rpu_that_cannot_be_read_leaves_the_defaults(settings, monkeypatch, tmp_path):
+    from app import dovi, optimizer, transcoder
+
+    info, plan, src, out = _full_transcode_fixture(settings, tmp_path)
+    info.dovi = DolbyVisionInfo(present=True, profile=5, rpu_present=True)
+    plan.dovi_present, plan.p5 = True, True
+    plan.master_display = settings.transcode.hdr.default_master_display
+    plan.max_cll = settings.transcode.hdr.default_max_cll
+    seen = {}
+    monkeypatch.setattr(dovi, "extract_rpu", lambda *_a: False)
+
+    def encode(_s, _i, p, _src, output, _tempdir, **_kw):
+        seen["plan"] = (p.master_display, p.max_cll)
+        Path(output).write_bytes(b"good output")
+
+    monkeypatch.setattr(optimizer, "run_shot_transcode", encode)
+    monkeypatch.setattr(transcoder, "analyze", lambda _s, _p: _out_info(out))
+    transcoder.run_full_transcode(settings, info, plan, src, out)
+    assert seen["plan"] == (settings.transcode.hdr.default_master_display,
+                            settings.transcode.hdr.default_max_cll)
 
 
 def test_run_full_transcode_keeps_a_verified_output(settings, monkeypatch, tmp_path):

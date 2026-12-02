@@ -23,6 +23,7 @@ import torch.nn.functional as F
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from student_v2 import Student, pack, unpack
+import dvsrc
 
 RULES = {"clean_level": 12.0, "texture_kurtosis": 3.0, "texture_frozen": 0.35}
 WEIGHTS = os.environ.get("GRAIN_WEIGHTS", "/weights")
@@ -77,9 +78,11 @@ def features(path, info, pairs=48):
     nm = None
     with torch.no_grad():
         for t in times:
-            raw = np.frombuffer(subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{max(t - 2 / fps, 0):.3f}", "-i", path,
-                                                "-map", "0:v:0", "-frames:v", "6", "-fps_mode", "passthrough", "-f", "rawvideo",
-                                                "-pix_fmt", "yuv420p10le", "-"], capture_output=True).stdout, np.uint16)
+            raw = np.frombuffer(subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *dvsrc.pre(path),
+                                                "-ss", f"{max(t - 2 / fps, 0):.3f}", "-i", path,
+                                                "-map", "0:v:0", "-frames:v", "6", *dvsrc.vf(path), "-fps_mode", "passthrough",
+                                                "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"], capture_output=True).stdout,
+                                np.uint16)
             if len(raw) < 6 * fs:
                 continue
             fr = torch.from_numpy(raw[:6 * fs].astype(np.float32).reshape(6, fs)).to(dev)

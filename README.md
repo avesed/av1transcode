@@ -10,7 +10,7 @@
 - **GPU 打分（Intel Arc）**：VMAF 可通过 libvmaf 的 SYCL 后端在 Arc 上计算，`optimizer.vmaf_sycl_device` 设为设备号启用（默认 -1 关闭）。4K 上实测每次探测1.7s/1 核/0.25GB，对比 CPU 的 5.6s/10.7 核/7.6GB，分数不变。每个任务开头会自证设备可用且与 CPU 后端一致，不一致就整个任务退回 CPU
 - **HDR 直通**：BT.2020 + PQ/HLG 色彩与母版元数据（mastering display / MaxCLL）完整保留
 - **Dolby Vision 存档**：
-  - P5：ICtCp → HDR10（`libplacebo`，需 Vulkan）
+  - P5：ICtCp → HDR10（`libplacebo`，需 Vulkan）。P5 流在 RPU 之外没有任何 HDR10 信息，母版显示（L6 亮度 + L9 原色）和 MaxCLL/MaxFALL（L6，未填时按 L1 统计）从 RPU 读出，同时写进 AV1 码流和 mkv 容器；读不出时用 `hdr` 里的默认值。optimizer 引擎逐镜头转换，GPU 预测探测（`probe_encoder: qsv`/`qsv+svt`）和 `grain_auto` 的分析、降噪、颗粒测量读的都是应用过 RPU 的画面
   - P7：取 BL（自带 HDR10）转码，RPU/EL 丢弃
   - P8：剥 RPU 后以 HDR10 编码
   - 三种均通过 `dovi_tool extract-rpu` **单独保存 `.rpu`** 到 rpu 目录

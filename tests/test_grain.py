@@ -72,8 +72,9 @@ class FakeService:
     """The grain service's HTTP API with scripted results. denoise: CFR re-encode of the source's video
     (drop_frame=True loses one); grain: the video handed back; fail: kinds that fail. Every job has three output
     lines, "<kind>: line <n>", sent for ?since= (lines=False: a server from before it, which sends none)."""
-    def __init__(self, on=True, drop_frame=False, fail=(), lines=True):
+    def __init__(self, on=True, drop_frame=False, fail=(), lines=True, dovi=True):
         self.on, self.drop_frame, self.fail, self.lines, self.calls = on, drop_frame, set(fail), lines, []
+        self.dovi = dovi                 # applies a P5 source's RPU when asked to (False: an image from before)
         svc = self
 
         class H(BaseHTTPRequestHandler):
@@ -108,6 +109,12 @@ class FakeService:
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def result(self, job):
+        v = self._result(job)
+        if self.dovi and job.get("dovi") and v.get("state") == "done":
+            v["result"] = dict(v["result"], dovi=True)
+        return v
+
+    def _result(self, job):
         kind = job["kind"]
         if kind in self.fail:
             return {"state": "failed", "error": f"{kind} broke", "log": ["boom"]}
@@ -181,12 +188,113 @@ def test_an_unreachable_service_degrades_to_the_plain_encode(settings, holey_sou
     assert out == holey_source and ctx is None
 
 
-def test_av1an_and_p5_never_ask_the_service(settings, service, holey_source):
+def test_av1an_never_asks_the_service(settings, service, holey_source):
     s = service()
-    for video, p5 in ((_video("av1an"), False), (_video(), True)):
-        out, ctx = grain.prepare(settings, _info(holey_source), video, p5, holey_source, settings.dirs.work, [])
-        assert out == holey_source and ctx is None
+    out, ctx = grain.prepare(settings, _info(holey_source), _video("av1an"), False, holey_source,
+                             settings.dirs.work, [])
+    assert out == holey_source and ctx is None
     assert s.calls == []
+
+
+def test_every_step_reads_a_p5_source_with_its_rpu_applied(settings, service, holey_source, av1_output):
+    """A P5 base layer is IPTPQc2: analysed, denoised or compared as it is, the service would describe a picture
+    nobody sees. Every step is asked to apply the RPU on the engine's own Vulkan device, and the context carries
+    that to the grain step after the encode."""
+    s = service()
+    settings.transcode.dovi.vulkan_device = "0"
+    out, ctx = grain.prepare(settings, _info(holey_source), _video(), True, holey_source, settings.dirs.work, [])
+    assert ctx is not None and out != holey_source
+    grain.finish(settings, ctx, av1_output, [24, 24], settings.dirs.work)
+    assert [c["kind"] for c in s.calls] == ["analyse", "denoise", "grain"]
+    assert all(c["dovi"] == {"vulkan_device": "0"} for c in s.calls)
+
+
+def test_other_sources_are_read_as_they_are(settings, service, holey_source):
+    s = service()
+    grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, [])
+    assert s.calls and not any("dovi" in c for c in s.calls)
+
+
+def test_a_service_that_cannot_apply_the_rpu_leaves_p5_without_grain_auto(settings, service, holey_source):
+    """A grain image from before P5 support ignores the parameter and works on the raw base layer, and its
+    denoised intermediate would reach the engine as HDR10. Without the service's word that it applied the RPU the
+    P5 source is encoded as it would be without grain_auto - before anything is denoised."""
+    s = service(dovi=False)
+    out, ctx = grain.prepare(settings, _info(holey_source), _video(), True, holey_source, settings.dirs.work, [])
+    assert out == holey_source and ctx is None
+    assert [c["kind"] for c in s.calls] == ["analyse"]
+
+
+def test_a_p5_grain_job_tells_the_engine_the_rpu_is_applied(settings, monkeypatch, tmp_path, holey_source):
+    """The denoised intermediate is the converted picture: the engine must not apply the RPU to it again."""
+    from app import optimizer, transcoder
+    from app.analyzer import MediaInfo
+    from app.decisions import TranscodePlan
+    from app.optimizer import MuxReport
+
+    seen = {}
+    for p5, denoised in ((True, True), (True, False), (False, True)):
+        plan = TranscodePlan()
+        plan.params, plan.p5 = _video(), p5
+        base = settings.dirs.work / "base.mkv"
+
+        def prepare(*a, _d=denoised, **_kw):
+            if not _d:
+                return a[4], None
+            base.write_bytes(b"denoised")
+            return base, grain.GrainContext(None, holey_source, {})
+
+        def encode(_s, _i, p, _src, output, _tempdir, **_kw):
+            seen[(p.p5, denoised)] = p.rpu_applied
+            Path(output).write_bytes(b"encoded")
+            return MuxReport(shots=(48,))
+        monkeypatch.setattr(grain, "prepare", prepare)
+        monkeypatch.setattr(grain, "finish", lambda *_a, **_k: None)
+        monkeypatch.setattr(optimizer, "run_shot_transcode", encode)
+        try:
+            transcoder.run_full_transcode(settings, MediaInfo(path=holey_source), plan, holey_source,
+                                          tmp_path / "o.mkv")
+        except Exception:                # the stand-in output is not a real file; only what the engine got matters
+            pass
+    assert seen == {(True, True): True, (True, False): False, (False, True): False}
+
+
+def test_the_server_turns_the_dovi_parameter_into_the_steps_environment():
+    srv = _server_module()
+    job = srv.Job("denoise", {"dovi": {"vulkan_device": "0"}})
+    env = srv.dovi_env(job, "/media/input/a.mp4")
+    assert env == {"GRAIN_DOVI_SRC": "/media/input/a.mp4", "GRAIN_DOVI_VK": "0"}
+    assert srv.with_dovi({"out": "x"}, env) == {"out": "x", "dovi": True}
+    assert srv.dovi_env(srv.Job("denoise", {}), "/media/input/a.mp4") == {}
+    assert srv.with_dovi({"out": "x"}, {}) == {"out": "x"}
+
+
+def _dvsrc(monkeypatch, src, vk="0"):
+    import importlib.util
+    monkeypatch.setenv("GRAIN_DOVI_SRC", str(src))
+    monkeypatch.setenv("GRAIN_DOVI_VK", vk)
+    spec = importlib.util.spec_from_file_location("dvsrc", Path(__file__).parents[1] / "grain" / "dvsrc.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_only_the_p5_source_is_read_through_the_rpu(monkeypatch, tmp_path):
+    """The service also reads what it wrote and what the engine encoded - HDR10 already, read as they are."""
+    src, other = tmp_path / "src.mp4", tmp_path / "enc.ivf"
+    src.touch()
+    other.touch()
+    d = _dvsrc(monkeypatch, src)
+    from app import dovi
+    from app.config import Settings
+    st = Settings()
+    st.transcode.dovi.vulkan_device = "0"
+    pre, chain = dovi.dv_apply_chain(st)
+    assert d.pre(src) == pre and d.CHAIN == chain            # the engine's own read, exactly
+    assert d.vf(src, "select='not(mod(n,3))'") == ["-vf", f"select='not(mod(n,3))',{chain}"]
+    assert d.pre(other) == [] and d.vf(other) == [] and d.vf(other, "x") == ["-vf", "x"]
+    assert d.stream_tags(src, {"width": 8, "color_range": "pc"})["color_transfer"] == "smpte2084"
+    assert d.stream_tags(other, {"color_range": "pc"}) == {"color_range": "pc"}
 
 
 def test_on_gives_the_denoised_video_the_sources_timestamps(settings, service, holey_source):

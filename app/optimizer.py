@@ -980,10 +980,24 @@ class ShotEncoder:
         self._task_peak = threading.local()
         # Dolby Vision Profile 5: the base layer is ICtCp, so it has to have its
         # RPU applied before it means anything. Done per shot rather than once
-        # over the whole file - see _acquire_shard.
-        self._p5 = bool(plan.p5 and settings.transcode.dovi.enabled)
+        # over the whole file - see _acquire_shard. Not when the input already
+        # has it applied (grain_auto's denoised intermediate of a P5 source).
+        self._p5 = bool(plan.p5 and settings.transcode.dovi.enabled
+                        and not plan.rpu_applied)
         self._shards: Dict[int, Path] = {}
+        # shots whose shard one task holds across its card and SVT probes
+        # (see _hold_shard): acquiring returns it, releasing leaves it
+        self._held_shards: set[int] = set()
         self._shard_lock = threading.Lock()
+        # A P5 source has no HDR10 SEI for ffmpeg to hand libsvtav1, so the
+        # static metadata the transcode read from its RPU is said explicitly
+        # (see dovi.svt_hdr_params) - whether or not this input still needs
+        # the RPU applied.
+        self._hdr_svt: Dict[str, str] = {}
+        if plan.p5 and settings.transcode.hdr.preserve:
+            from app import dovi  # local import avoids a cycle
+
+            self._hdr_svt = dovi.svt_hdr_params(plan.master_display, plan.max_cll)
         # seconds each file's video starts after its container, by path; see
         # _lead_of. Probed once per file, so the source and the output.
         self._leads: Dict[str, float] = {}
@@ -2632,11 +2646,39 @@ class ShotEncoder:
         """
         if not self._needs_shard():
             return None
+        with self._shard_lock:
+            held = self._shards.get(idx) if idx in self._held_shards else None
+        if held is not None:
+            return held
         dest = self._shard_dir(w1 - w0) / f"dv_{id(self):x}_{idx:05d}.mkv"
         with self._shard_lock:
             self._shards[idx] = dest
         self._make_shard(idx, w0, w1, vf, dest)
         return dest
+
+    @contextlib.contextmanager
+    def _hold_shard(self, idx: int, s0: int, s1: int) -> Iterator[Optional[Path]]:
+        """Keep shot idx's P5 shard for everything inside: the card probes and
+        the SVT probes of one task read the same converted window, so it is
+        built once rather than once per pass. Inside, _acquire_shard returns
+        it and _release_shard leaves it; it goes when the block ends.
+
+        Only for P5. An SSIMULACRA2 job stages too, but its card probes read
+        the source as they always have."""
+        if not self._p5:
+            yield None
+            return
+        w0, w1 = self._probe_window(s0, s1)
+        _, probe_vf = self._probe_input(w0, w1)
+        shard = self._acquire_shard(idx, w0, w1, probe_vf)
+        with self._shard_lock:
+            self._held_shards.add(idx)
+        try:
+            yield shard
+        finally:
+            with self._shard_lock:
+                self._held_shards.discard(idx)
+            self._release_shard(idx)
 
     def _cleanup_shards(self) -> None:
         """Drop any shard a failed phase left staged.
@@ -2658,6 +2700,8 @@ class ShotEncoder:
         if not self._needs_shard():
             return
         with self._shard_lock:
+            if idx in self._held_shards:
+                return
             dest = self._shards.pop(idx, None)
         if dest is not None:
             _unlink(dest)
@@ -3156,7 +3200,8 @@ class ShotEncoder:
                                  self._GPU_SLOT_WAIT, what):
             yield
 
-    def _qsv_probe_encode(self, w0: int, w1: int, q: int, out: Path) -> None:
+    def _qsv_probe_encode(self, w0: int, w1: int, q: int, out: Path,
+                          shard: Optional[Path] = None) -> None:
         """One probe encode that really never leaves the card.
 
         It used to say that and not do it: VA-API decoded into a hwdownload,
@@ -3187,7 +3232,17 @@ class ShotEncoder:
         map refits online from whatever the card produces - but every offline
         number that justified the byte feature was computed from av1_qsv
         output and does not describe what this path now writes.
+
+        With a shard - a Dolby Vision P5 shot, whose window only means
+        something once libplacebo has applied the RPU - the card encodes the
+        shard instead: decoded in software (it is FFV1 in tmpfs), uploaded,
+        and nothing else, since the probe-side subsampling and scaling are
+        already baked into it. Reading the source here would hand the card
+        the raw ICtCp base layer, and score it against the same.
         """
+        if shard is not None:
+            self._qsv_probe_encode_shard(w0, w1, q, out, shard)
+            return
         vf: List[str] = []
         rate = self._probing_rate()
         if rate > 1:
@@ -3212,6 +3267,25 @@ class ShotEncoder:
             # graph: measured, 77 frames written for 64, or AVERROR_BUG. The
             # count and the timestamps now hold through it (_window_encode),
             # the frames at probing_rate 2 do not, so it is still caught
+            self._run_read(args, 3600, "card probe encode", (w0, w1))
+
+    def _qsv_probe_encode_shard(self, w0: int, w1: int, q: int, out: Path,
+                                shard: Path) -> None:
+        """_qsv_probe_encode of a staged shard (see there)."""
+        nodes = _render_nodes()
+        if not nodes:
+            raise TranscodeError("card probe encode: no /dev/dri render node")
+        exact_vf, exact_out = self._window_encode(w0, w1, shard)
+        args = ([self.ffmpeg, "-hide_banner", "-loglevel", "info", "-nostats", "-y",
+                 "-threads", "4", "-vaapi_device", nodes[0],
+                 "-i", str(shard), "-map", "0:v:0",
+                 # shards are 10-bit 4:2:0 whatever the source (_extract_window)
+                 "-vf", ",".join(exact_vf + ["format=p010le", "hwupload"])]
+                + exact_out
+                + ["-c:v", "av1_vaapi", "-rc_mode", "ICQ",
+                   "-global_quality", str(q), "-f", "ivf", str(out)])
+        with self._gpu_slot(f"probe encode q={q}",
+                            self._est_qsv_probe_mb(w1 - w0)):
             self._run_read(args, 3600, "card probe encode", (w0, w1))
 
     def _probe_shot_qsv(self, idx: int, s0: int, s1: int,
@@ -3248,12 +3322,23 @@ class ShotEncoder:
         lo, hi = min(qgrid), max(qgrid)
         scores: Dict[int, float] = {}
         bpf: Dict[int, float] = {}
-        for q in (lo, hi):
-            self._check_cancel()
-            scores[q], bpf[q] = self._qsv_score(idx, w0, w1, q)
+        # P5: the converted window, the one the task already holds when its
+        # SVT probes follow (_hold_shard), else built here for these two
+        shard = None
+        if self._p5:
+            _, probe_vf = self._probe_input(w0, w1)
+            shard = self._acquire_shard(idx, w0, w1, probe_vf)
+        try:
+            for q in (lo, hi):
+                self._check_cancel()
+                scores[q], bpf[q] = self._qsv_score(idx, w0, w1, q, shard)
+        finally:
+            if shard is not None:
+                self._release_shard(idx)
         return scores, bpf
 
-    def _qsv_score(self, idx: int, w0: int, w1: int, q: int) -> Tuple[float, float]:
+    def _qsv_score(self, idx: int, w0: int, w1: int, q: int,
+                   shard: Optional[Path] = None) -> Tuple[float, float]:
         """Score one QSV probe, and report what it cost in bytes per frame.
 
         The bytes are free - the probe writes the file either way - and they
@@ -3272,12 +3357,12 @@ class ShotEncoder:
         frames = max(1, (w1 - w0) // self._probing_rate())
         try:
             # inside the try: a failed or rebuilt encode leaves a partial file
-            self._qsv_probe_encode(w0, w1, q, ivf)
+            self._qsv_probe_encode(w0, w1, q, ivf, shard)
             try:
                 size = ivf.stat().st_size
             except OSError:
                 size = 0
-            return self._score_probe(w0, w1, ivf, idx, q), size / frames
+            return self._score_probe(w0, w1, ivf, idx, q, shard), size / frames
         finally:
             if not self.opt.keep_probes:
                 try:
@@ -3354,15 +3439,17 @@ class ShotEncoder:
 
         def anchor_one(idx: int, lp: int, _slot: int, _threads: int) -> object:
             s0, s1 = shots[idx]
-            svt = self._probe_shot(idx, s0, s1, grid, lp)
-            crf_star = self._crossing(svt)
-            try:
-                qs, _ = self._probe_shot_qsv(idx, s0, s1, qgrid)
-            except GraphRebuilt as e:
-                # the source changes parameters in this window: no pair from
-                # it, and nothing wrong with the card (see _note_rebuild)
-                self._note_rebuild(*self._probe_window(s0, s1), e)
-                qs = {}
+            with self._hold_shard(idx, s0, s1):
+                svt = self._probe_shot(idx, s0, s1, grid, lp)
+                crf_star = self._crossing(svt)
+                try:
+                    qs, _ = self._probe_shot_qsv(idx, s0, s1, qgrid)
+                except GraphRebuilt as e:
+                    # the source changes parameters in this window: no pair
+                    # from it, and nothing wrong with the card (see
+                    # _note_rebuild)
+                    self._note_rebuild(*self._probe_window(s0, s1), e)
+                    qs = {}
             q_star = self._crossing(qs)
             with lock:
                 samples[idx] = svt
@@ -3391,18 +3478,20 @@ class ShotEncoder:
 
         def bulk_one(idx: int, lp: int, _slot: int, _threads: int) -> object:
             s0, s1 = shots[idx]
-            try:
-                q_star = self._crossing(self._probe_shot_qsv(idx, s0, s1, qgrid)[0])
-            except GraphRebuilt as e:
-                self._note_rebuild(*self._probe_window(s0, s1), e)
-                q_star = None
-            if q_star is not None and fit["q_lo"] <= q_star <= fit["q_hi"]:
-                with lock:
-                    mapped[idx] = self._map_crf(q_star, fit, grid)
-                return None
-            # outside what the anchors cover, or never crossed the target:
-            # an extrapolated line is exactly what missed by 10 CRF once
-            svt = self._probe_shot(idx, s0, s1, grid, lp)
+            with self._hold_shard(idx, s0, s1):
+                try:
+                    q_star = self._crossing(self._probe_shot_qsv(idx, s0, s1, qgrid)[0])
+                except GraphRebuilt as e:
+                    self._note_rebuild(*self._probe_window(s0, s1), e)
+                    q_star = None
+                if q_star is not None and fit["q_lo"] <= q_star <= fit["q_hi"]:
+                    with lock:
+                        mapped[idx] = self._map_crf(q_star, fit, grid)
+                    return None
+                # outside what the anchors cover, or never crossed the
+                # target: an extrapolated line is exactly what missed by 10
+                # CRF once
+                svt = self._probe_shot(idx, s0, s1, grid, lp)
             with lock:
                 samples[idx] = svt
             return None
@@ -3715,6 +3804,11 @@ class ShotEncoder:
             return self._est_probe_gb(w1 - w0, lp)
 
         def run_one(idx: int, lp: int, _slot: int, _threads: int) -> object:
+            # a P5 shot's card and SVT probes share one converted window
+            with self._hold_shard(idx, *shots[idx]):
+                return run_held(idx, lp)
+
+        def run_held(idx: int, lp: int) -> object:
             s0, s1 = shots[idx]
             q_star, qs, bpf = None, None, None
             try:
@@ -5102,6 +5196,7 @@ class ShotEncoder:
                  "-vf", ",".join(vf), *exact_out]
         svt = _svt_params_dict(self.video)
         svt["lp"] = lp
+        svt.update(self._hdr_svt)
         args += ["-c:v", "libsvtav1", "-preset", str(self.video.preset)]
         args += self._crf_args(crf, svt)
         if self.video.keyint:

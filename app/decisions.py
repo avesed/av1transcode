@@ -22,6 +22,10 @@ class TranscodePlan:
     dovi_present: bool = False
     p5: bool = False
     p5_method: str = "libplacebo"
+    # The encode input already has the P5 RPU applied (grain_auto's denoised
+    # intermediate is built from the converted picture), so the engine reads it
+    # as the HDR10 it is instead of applying the RPU a second time.
+    rpu_applied: bool = False
     rpu_path: Optional[Path] = None
     color_primaries: str = "bt709"
     color_trc: str = "bt709"
@@ -78,11 +82,16 @@ def _color_tags_for(settings: Settings, info: MediaInfo, plan: TranscodePlan) ->
         plan.colorspace = "bt2020nc"
         plan.color_range = "tv"
         if settings.transcode.hdr.preserve:
+            # A P5 stream says nothing about itself outside the RPU - no PQ
+            # transfer, no SEI - so is_hdr is False, yet what it becomes is
+            # HDR10. The defaults hold until the transcode reads the real
+            # values from the RPU (dovi.rpu_hdr10_metadata).
+            hdr10 = info.is_hdr or plan.p5
             plan.master_display = info.color.mastering_display or (
-                settings.transcode.hdr.default_master_display if info.is_hdr else None
+                settings.transcode.hdr.default_master_display if hdr10 else None
             )
             plan.max_cll = info.color.max_cll or (
-                settings.transcode.hdr.default_max_cll if info.is_hdr else None
+                settings.transcode.hdr.default_max_cll if hdr10 else None
             )
         return
     if base == "hlg":
@@ -182,7 +191,8 @@ def decide_action(settings: Settings, info: MediaInfo, preset_name: str = "",
             if info.dovi.profile == 5:
                 plan.p5 = True
                 plan.p5_method = settings.transcode.dovi.p5_method
-                plan.notes.append("P5: convert ICtCp BL to HDR10 (BT.2020+PQ)")
+                plan.notes.append("P5: convert ICtCp BL to HDR10 (BT.2020+PQ), static "
+                                  "metadata from the RPU (L6/L9/L1)")
             elif info.dovi.profile in (7, 8):
                 plan.notes.append(
                     f"P{info.dovi.profile}: encode {('base layer' if info.dovi.profile==7 else 'BL')} "

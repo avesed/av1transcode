@@ -45,12 +45,30 @@ class GrainUnreachable(GrainError):
 
 
 class GrainContext(NamedTuple):
-    """What finish() needs from prepare(): the service, the source the grain is measured against, and the share of
-    the measured grain to write back (the profile's grain_strength)."""
+    """What finish() needs from prepare(): the service, the source the grain is measured against, the share of
+    the measured grain to write back (the profile's grain_strength), and the Dolby Vision request parameters every
+    read of a P5 source needs (see _dovi_params; empty otherwise)."""
     service: "GrainService"
     source: Path
     decision: dict
     strength: float = 0.5
+    dovi: Optional[dict] = None
+
+
+def _dovi_params(settings: Settings, p5: bool) -> dict:
+    """The request parameters that make the service read a Dolby Vision P5 source the way the engine does: with
+    its RPU applied by libplacebo on the configured Vulkan device. A P5 base layer is IPTPQc2 and means nothing
+    before that - measured, denoised or compared as it is, every number the service produced would describe a
+    picture nobody sees. {} for any other source."""
+    if not p5:
+        return {}
+    return {"dovi": {"vulkan_device": (settings.transcode.dovi.vulkan_device or "").strip()}}
+
+
+def _dovi_confirmed(result: dict, dovi: dict) -> bool:
+    """Whether a step that was asked to apply the RPU says it did. A service from before P5 support ignores the
+    parameter and works on the raw base layer; its denoised intermediate would then go to the engine as HDR10."""
+    return not dovi or result.get("dovi") is True
 
 
 class JobLog:
@@ -362,10 +380,10 @@ def prepare(settings: Settings, info: MediaInfo, video: VideoParams, p5: bool, e
     if video.engine != "optimizer":
         jlog.say("WARNING", "grain_auto needs the optimizer engine; encoding {} without it", info.path.name)
         return encode_input, None
-    if p5:
-        jlog.say("WARNING", "grain_auto: Dolby Vision profile 5 is converted shot by shot inside the engine and "
-                 "cannot be denoised first; encoding {} without it", info.path.name)
-        return encode_input, None
+    # Dolby Vision P5: every read the service makes of the source applies the RPU, so it analyses and denoises the
+    # HDR10 picture the engine would otherwise convert shot by shot, and the denoised intermediate IS that picture
+    # (the transcode then tells the engine not to apply the RPU again: plan.rpu_applied)
+    dovi = _dovi_params(settings, p5)
     svc = GrainService(cfg.url, cfg.timeout_hours * 3600, log_path=log_path)
 
     def stage(name: str) -> None:
@@ -380,11 +398,15 @@ def prepare(settings: Settings, info: MediaInfo, video: VideoParams, p5: bool, e
 
     stage("grain_analyse")
     try:
-        dec = svc.run("analyse", {"source": str(encode_input)}, prog, cancel_flag)
+        dec = svc.run("analyse", {"source": str(encode_input), **dovi}, prog, cancel_flag)
     except GrainError as e:
         if cancel_flag is not None and cancel_flag():
             raise
         jlog.say("WARNING", "grain_auto: analysis failed, encoding {} as it is: {}", info.path.name, e)
+        return encode_input, None
+    if not _dovi_confirmed(dec, dovi):
+        jlog.say("WARNING", "grain_auto: the grain service does not apply Dolby Vision RPUs (an image from before "
+                 "P5 support); encoding the P5 source {} without grain_auto", info.path.name)
         return encode_input, None
     f = dec.get("features") or {}
     forced = not dec.get("on") and video.grain_force
@@ -402,7 +424,10 @@ def prepare(settings: Settings, info: MediaInfo, video: VideoParams, p5: bool, e
     tmp_files += [dn, ts] + ([] if cfg.keep_intermediate else [base])
     t0 = time.monotonic()
     try:
-        r = svc.run("denoise", {"source": str(encode_input), "out": str(dn), "model": cfg.model}, prog, cancel_flag)
+        r = svc.run("denoise", {"source": str(encode_input), "out": str(dn), "model": cfg.model, **dovi}, prog,
+                    cancel_flag)
+        if not _dovi_confirmed(r, dovi):
+            raise GrainError("the service denoised without applying the Dolby Vision RPU")
         n_ts = _write_timestamps(settings, encode_input, ts)
         n_dn = _frames(settings, dn)
         if n_ts not in (n_dn, n_dn + 1):                 # + 1: mkvextract's end line
@@ -422,7 +447,7 @@ def prepare(settings: Settings, info: MediaInfo, video: VideoParams, p5: bool, e
     _unlink(dn, ts)
     jlog.say("INFO", "grain_auto: {} frames denoised with {} in {:.0f} s -> {}{}", n_dn, r.get("model"),
              time.monotonic() - t0, base.name, " (HDR10 metadata carried over)" if hdr else "")
-    return base, GrainContext(svc, encode_input, dec, float(video.grain_strength))
+    return base, GrainContext(svc, encode_input, dec, float(video.grain_strength), dovi or None)
 
 
 def finish(settings: Settings, ctx: GrainContext, output: Path, shots: Sequence[int], work_dir: Path,
@@ -453,8 +478,10 @@ def finish(settings: Settings, ctx: GrainContext, output: Path, shots: Sequence[
         rate = _rate(settings, output)
         res = ctx.service.run("grain", {"source": str(ctx.source), "video": str(vid), "shots": list(shots),
                                         "fps": rate or "24000/1001", "out": str(out_ivf), "work": str(gwork),
-                                        "strength": ctx.strength},
+                                        "strength": ctx.strength, **(ctx.dovi or {})},
                               (lambda p: progress_cb(round(p * 100, 1), None)) if progress_cb else None, cancel_flag)
+        if not _dovi_confirmed(res, ctx.dovi or {}):
+            raise GrainError("the service measured the grain without applying the Dolby Vision RPU")
         if _frames(settings, out_ivf) != n_out:
             raise GrainError("the grain-synthesis stream lost frames")
         # the output's other tracks, chapters, attachments, tags and title first (-D: no video), the grain stream on

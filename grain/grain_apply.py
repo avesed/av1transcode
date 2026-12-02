@@ -27,6 +27,7 @@ import torch
 import torch.nn.functional as F
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+import dvsrc                                  # noqa: E402 - a Dolby Vision P5 source's reads apply its RPU
 EDGES = [0, 16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256]
 STEP = int(os.environ.get("GRAIN_STEP", "3"))
 FLICKER_SHOTS = int(os.environ.get("GRAIN_FLICKER_SHOTS", "10"))
@@ -115,13 +116,17 @@ def reader_raw(path, w, h, grain=True, hw=False, select=None):
     fs = w * h * 3 // 2
     pre = ([] if grain else ["-export_side_data", "film_grain"])
     node = os.environ.get("RENDER_NODE")
-    surf = HW_DOWNLOAD.get(probe(path, "pix_fmt")) if hw and node else None
+    dv = dvsrc.applies(path)                             # a P5 source: decoded in software, its RPU applied on Vulkan
+    surf = HW_DOWNLOAD.get(probe(path, "pix_fmt")) if hw and node and not dv else None
     if not surf and DAV1D_FRAMES and probe(path, "codec_name") == "av1":
         pre += ["-threads", str(len(os.sched_getaffinity(0))), "-max_frame_delay", str(DAV1D_FRAMES)]
     chain = [f"select='{select}'"] if select else []      # before hwdownload: a dropped frame never crosses PCIe
     if surf:
         pre += ["-hwaccel", "vaapi", "-hwaccel_device", node, "-hwaccel_output_format", "vaapi"]
         chain += ["hwdownload", f"format={surf}", "format=yuv420p10le"]
+    if dv:
+        pre += dvsrc.pre(path)
+        chain.append(dvsrc.CHAIN)                        # after select: a dropped frame is never uploaded
     vf = ["-vf", ",".join(chain)] if chain else []
     p = subprocess.Popen(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *pre, "-i", path, "-map", "0:v:0", *vf,
                           "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"], stdout=subprocess.PIPE)
@@ -243,7 +248,7 @@ def frames(path, w, h, grain=True, hw=False, step=0, ranges=()):
     """the kept frames of path (keep(step, ranges)) as int16 10-bit (Y, U, V) on dev: read on the card when GRAIN_ZC
     allows and its first ZC_CHECK kept frames equal the CPU read's, else on the CPU. grain=False (the film grain
     exported, not applied) reads on the CPU."""
-    if ZC_MODE != "off" and dev.type == "xpu" and grain and not hw:
+    if ZC_MODE != "off" and dev.type == "xpu" and grain and not hw and not dvsrc.applies(path):
         gen = None
         try:
             import itertools

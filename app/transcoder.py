@@ -445,12 +445,32 @@ def run_full_transcode(
 
     # --- Dolby Vision pre-processing ---
     if info.dovi.present:
-        if plan.rpu_path is not None:
-            ok = dovi.extract_rpu(settings, source, plan.rpu_path, info.dovi.profile)
-            if not ok:
-                logger.warning("RPU extraction failed for {}, continuing without it", source)
-
         dovi_cfg = settings.transcode.dovi
+        # A P5 source keeps its HDR10 static metadata in the RPU and nowhere
+        # else, so its RPU is read even when it is not being saved.
+        p5_meta = bool(plan.p5 and dovi_cfg.enabled and settings.transcode.hdr.preserve)
+        rpu_file = plan.rpu_path
+        if rpu_file is None and p5_meta:
+            rpu_file = work_dir / f"{source.stem}.p5_{time.time_ns()}.rpu"
+            tmp_files.append(rpu_file)
+        rpu_ok = False
+        if rpu_file is not None:
+            rpu_ok = dovi.extract_rpu(settings, source, rpu_file, info.dovi.profile)
+            if not rpu_ok:
+                logger.warning("RPU extraction failed for {}, continuing without it", source)
+        if p5_meta:
+            meta = dovi.rpu_hdr10_metadata(settings, rpu_file) if rpu_ok else None
+            if meta is not None:
+                plan.master_display = meta.master_display
+                plan.max_cll = meta.max_cll or plan.max_cll
+                logger.info("P5: HDR10 metadata from the RPU: mastering display {}, "
+                            "MaxCLL/MaxFALL {} ({})", plan.master_display,
+                            plan.max_cll, meta.sources)
+            else:
+                logger.warning("P5: no HDR10 metadata could be read from the RPU of {}; "
+                               "the output carries the configured defaults ({}, {})",
+                               source.name, plan.master_display, plan.max_cll)
+
         if dovi_cfg.enabled:
             if plan.p5 and video.engine == "optimizer":
                 # The shot-based engine applies the RPU per shot, into tmpfs.
@@ -492,6 +512,9 @@ def run_full_transcode(
                 stage_cb, progress_cb, cancel_flag, log_path)
         except grain_auto.GrainError as e:   # only a cancel gets here: prepare() degrades everything else
             raise TranscodeError("Job cancelled by user") from e
+        if grain_ctx is not None and plan.p5:
+            # the denoised intermediate was built from the converted picture
+            plan.rpu_applied = True
 
     # --- av1an encode ---
     tempdir = work_dir / f"av1an_{time.time_ns()}"
@@ -582,7 +605,7 @@ def run_full_transcode(
 # What run_full_transcode creates under dirs.work. A sweep only ever removes
 # these patterns: dirs.work is a directory the operator configured and may well
 # hold things this program did not put there.
-_WORK_ARTEFACTS = ("av1an_*", "*.dv_p5.mkv", "*.dv_bl.mkv")
+_WORK_ARTEFACTS = ("av1an_*", "*.dv_p5.mkv", "*.dv_bl.mkv", "*.p5_*.rpu")
 
 
 def sweep_stale_work(settings: Settings) -> int:

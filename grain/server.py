@@ -6,6 +6,8 @@ av1transcode (profile switch grain_auto) asks it, in order, for:
                                                  the caller puts the source's timestamps back)
   grain    {"source", "video", "shots", "fps", "out", "work", "strength"?}
                                               -> out: VIDEO (an AV1 ivf) with a measured film grain table written in
+Any of the three takes "dovi": {"vulkan_device": ...} for a Dolby Vision profile 5 source: every read of the source
+then applies its RPU (dvsrc.py), and the result says "dovi": true - the caller's proof that it did.
 API (JSON):
   GET  /health                       {"ok": true, "device", "busy": job id or null, "models": [...]}
   POST /jobs {"kind": ..., ...}      {"id"}
@@ -106,6 +108,20 @@ def py_env(**extra):
     return env
 
 
+def dovi_env(job, src):
+    """the step's environment for a Dolby Vision P5 source (dvsrc.py), {} for any other"""
+    dv = job.params.get("dovi")
+    if not isinstance(dv, dict):
+        return {}
+    return {"GRAIN_DOVI_SRC": src, "GRAIN_DOVI_VK": str(dv.get("vulkan_device") or "")}
+
+
+def with_dovi(result, env):
+    if env:
+        result["dovi"] = True
+    return result
+
+
 def probe_frames(path):
     """frame count for progress: the stream's own count when the container has one, else duration x rate."""
     s = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
@@ -120,9 +136,10 @@ def probe_frames(path):
 
 def do_analyse(job):
     src = allowed(job.params["source"], True)
+    dv = dovi_env(job, src)
     with tempfile.NamedTemporaryFile(suffix=".json") as tf:
-        run_proc(job, [sys.executable, f"{HERE}/analyse.py", src, "--json", tf.name], py_env())
-        return json.load(open(tf.name))
+        run_proc(job, [sys.executable, f"{HERE}/analyse.py", src, "--json", tf.name], py_env(**dv))
+        return with_dovi(json.load(open(tf.name)), dv)
 
 
 def fast_net(model):
@@ -140,10 +157,11 @@ def do_denoise(job):
     total, width = probe_frames(src)
     tmp = tempfile.mkdtemp(prefix=".grain_dn_", dir=os.path.dirname(out))
     mixed = fast_net(model)
+    dv = dovi_env(job, src)
     env = py_env(COMPILE="1", COMPILE_SP="1", FUSED="1", FLOWMW="480" if mixed else "960", FASTASM="1",
                  TILES="2" if width > 1920 else "1", **({"INT8_MID": mixed} if mixed else {}),
                  LIMIT="1.3", LIMWIN="25", LOSSLESS="av1hw", PROGRESS_EVERY="50",
-                 SPYNET=f"{WEIGHTS}/spynet.pt", RENDER_NODE=os.environ.get("RENDER_NODE", "/dev/dri/renderD128"))
+                 SPYNET=f"{WEIGHTS}/spynet.pt", RENDER_NODE=os.environ.get("RENDER_NODE", "/dev/dri/renderD128"), **dv)
 
     def on_line(line):
         if line.startswith("PROGRESS "):
@@ -153,7 +171,7 @@ def do_denoise(job):
         os.replace(f"{tmp}/v3_1.mkv", out)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    return {"out": out, "model": model, "frames": total}
+    return with_dovi({"out": out, "model": model, "frames": total}, dv)
 
 
 def do_grain(job):
@@ -180,10 +198,11 @@ def do_grain(job):
             job.progress = max(job.progress, min(lo + span * int(m.group(2)) / total, lo + span))
         if line.startswith("RESULT "):
             result.update(json.loads(line[7:]))
+    dv = dovi_env(job, src)
     run_proc(job, [sys.executable, f"{HERE}/grain_apply.py", src, video, sj, p["fps"], out, work, str(p.get("chroma", 1.0)),
                    str(float(p.get("strength", 1.0)))],
-             py_env(RENDER_NODE=os.environ.get("RENDER_NODE", "/dev/dri/renderD128")), on_line)
-    return result
+             py_env(RENDER_NODE=os.environ.get("RENDER_NODE", "/dev/dri/renderD128"), **dv), on_line)
+    return with_dovi(result, dv)
 
 
 KINDS = {"analyse": do_analyse, "denoise": do_denoise, "grain": do_grain}
@@ -222,7 +241,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             busy = next((j.id for j in JOBS.values() if j.state == "running"), None)
             return self._send(200, {"ok": True, "device": DEV, "busy": busy, "models": list(MODELS),
-                                    "default_model": DEFAULT_MODEL, "fast": [m for m in MODELS if fast_net(m)]})
+                                    "default_model": DEFAULT_MODEL, "fast": [m for m in MODELS if fast_net(m)],
+                                    "dovi": True})
         url = urlsplit(self.path)
         m = re.fullmatch(r"/jobs/([0-9a-f]+)", url.path)
         if m and m.group(1) in JOBS:
@@ -247,6 +267,10 @@ class Handler(BaseHTTPRequestHandler):
                 for k in ("out", "work"):
                     if k in body:
                         allowed(body[k])
+                dv = body.get("dovi")
+                if dv is not None and not (isinstance(dv, dict) and re.fullmatch(
+                        r"[A-Za-z0-9:._-]*", str(dv.get("vulkan_device") or ""))):
+                    raise ValueError("dovi must be {\"vulkan_device\": <ffmpeg vulkan device>}")
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
             job = Job(kind, body)

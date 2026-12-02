@@ -1597,6 +1597,151 @@ def test_non_p5_job_never_builds_a_shard(settings, info, plan, tmp_path):
     enc._release_shard(0)                       # must be a no-op, not a crash
 
 
+_P5_MD = "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,1)"
+
+
+def test_p5_final_encode_writes_the_rpus_hdr10_metadata(settings, info, plan, tmp_path):
+    """A P5 stream has no HDR10 SEI for ffmpeg to hand libsvtav1, so the static
+    metadata the transcode read from the RPU goes in as SVT parameters - into
+    the AV1 stream as metadata OBUs, as an HDR10 source's own SEI does."""
+    plan.master_display, plan.max_cll = _P5_MD, "1001,60"
+    enc = _p5_encoder(settings, info, plan, tmp_path, tmp_path)
+    cmds = []
+
+    def fake_run(self, args, timeout=None):
+        args = [str(a) for a in args]
+        cmds.append(args)
+        _write_out(args, b"ivf")
+        return ""
+
+    enc._run = fake_run.__get__(enc)
+    enc._encode_shot(0, 0, 90, 30.0, lp=4)
+    params = cmds[0][cmds[0].index("-svtav1-params") + 1].split(":")
+    assert ("mastering-display=G(0.1700,0.7970)B(0.1310,0.0460)R(0.7080,0.2920)"
+            "WP(0.3127,0.3290)L(1000.0000,0.0001)") in params
+    assert "content-light=1001,60" in params
+
+
+def test_a_non_p5_encode_gets_no_hdr_parameters_of_ours(settings, info, plan, tmp_path):
+    """An HDR10 source's metadata reaches libsvtav1 from its own SEI through
+    ffmpeg; nothing is said on top of it."""
+    plan.master_display, plan.max_cll = _P5_MD, "1001,60"
+    enc = make_encoder(settings, info, plan, tmp_path)
+    cmds = []
+
+    def fake_run(self, args, timeout=None):
+        args = [str(a) for a in args]
+        cmds.append(args)
+        _write_out(args, b"ivf")
+        return ""
+
+    enc._run = fake_run.__get__(enc)
+    enc._encode_shot(0, 0, 90, 30.0, lp=4)
+    params = cmds[0][cmds[0].index("-svtav1-params") + 1]
+    assert "mastering-display" not in params and "content-light" not in params
+
+
+def test_a_p5_input_with_the_rpu_applied_is_read_as_the_hdr10_it_is(settings, info, plan, tmp_path):
+    """grain_auto's denoised intermediate of a P5 source is built from the
+    converted picture: applying the RPU to it again would map HDR10 as if it
+    were IPTPQc2. It is read like any HDR10 input - and still gets the RPU's
+    static metadata, which it has no SEI for either."""
+    plan.rpu_applied = True
+    plan.master_display, plan.max_cll = _P5_MD, "1001,60"
+    cache = tmp_path / "shm"
+    cache.mkdir()
+    enc = _p5_encoder(settings, info, plan, tmp_path, cache)
+    assert enc._acquire_shard(0, 0, 90, []) is None
+    cmds = []
+
+    def fake_run(self, args, timeout=None):
+        args = [str(a) for a in args]
+        cmds.append(args)
+        _write_out(args, b"ivf")
+        return ""
+
+    enc._run = fake_run.__get__(enc)
+    enc._encode_shot(0, 0, 90, 30.0, lp=4)
+    cmd = cmds[0]
+    assert "-init_hw_device" not in cmd
+    assert "apply_dolbyvision" not in " ".join(cmd)
+    assert "content-light=1001,60" in cmd[cmd.index("-svtav1-params") + 1].split(":")
+
+
+def test_p5_card_probes_encode_the_shard_their_svt_probes_reuse(settings, info, plan, tmp_path,
+                                                                 monkeypatch):
+    """The card probes of a P5 shot read the source: VA-API decoded the raw
+    IPTPQc2 base layer, av1_vaapi encoded it and VMAF scored it against the
+    same unconverted frames, so the prediction that places the SVT probes was
+    measured on a picture nobody sees. The card now encodes the converted
+    shard, built once per shot and read by the SVT probes after it too."""
+    monkeypatch.setattr(opt, "_render_nodes", lambda: ["/dev/dri/renderD129"])
+    monkeypatch.setattr(opt.gpuwatch, "gpu_usable", lambda: (True, ""))
+    o = settings.transcode.optimizer
+    o.probe_encoder, o.gpu_probe_anchors = "qsv+svt", 6
+    o.probe_crfs = [20, 26, 32, 38, 44]
+    cache = tmp_path / "shm"
+    cache.mkdir()
+    enc = _p5_encoder(settings, info, plan, tmp_path, cache)
+    enc._lead_of = lambda path: 0.0
+    cmds = []
+
+    def fake_run(args, timeout=None):
+        args = [str(a) for a in args]
+        cmds.append(args)
+        if "-lavfi" in args:
+            _write_score(args, 90.0)
+        else:
+            _write_out(args, b"x")
+        return ""
+
+    monkeypatch.setattr(enc, "_run", fake_run)
+    samples = enc.probe_all_verified([(0, 100), (100, 200)], list(o.probe_crfs))
+    assert set(samples) == {0, 1} and samples[0]
+    shards = [c for c in cmds if "ffv1" in c]
+    assert len(shards) == 2, "a shot's card and SVT probes did not share its shard"
+    assert all("apply_dolbyvision=1" in c[c.index("-vf") + 1] for c in shards)
+    card = [c for c in cmds if "av1_vaapi" in c]
+    assert len(card) == 4                                  # both ends of the q grid, two shots
+    for c in card:
+        assert c[c.index("-i") + 1].startswith(str(cache))
+        assert c[c.index("-vf") + 1].endswith("format=p010le,hwupload")
+        assert "-hwaccel" not in c
+    for c in cmds:
+        if "-lavfi" in c or "av1_vaapi" in c or "libsvtav1" in c:
+            assert str(enc.source) not in c
+    assert not list(cache.iterdir()), "a shard outlived its shot"
+
+
+def test_a_p5_card_probe_alone_builds_and_drops_its_own_shard(settings, info, plan, tmp_path,
+                                                              monkeypatch):
+    """qsv mode maps most shots from the card alone, with no SVT probe after:
+    the shard is built for the card's two probes and gone when they are."""
+    monkeypatch.setattr(opt, "_render_nodes", lambda: ["/dev/dri/renderD129"])
+    monkeypatch.setattr(opt.gpuwatch, "gpu_usable", lambda: (True, ""))
+    settings.transcode.optimizer.probe_encoder = "qsv"
+    cache = tmp_path / "shm"
+    cache.mkdir()
+    enc = _p5_encoder(settings, info, plan, tmp_path, cache)
+    enc._lead_of = lambda path: 0.0
+    cmds = []
+
+    def fake_run(args, timeout=None):
+        args = [str(a) for a in args]
+        cmds.append(args)
+        if "-lavfi" in args:
+            _write_score(args, 90.0)
+        else:
+            _write_out(args, b"x")
+        return ""
+
+    monkeypatch.setattr(enc, "_run", fake_run)
+    enc._probe_shot_qsv(0, 0, 100, enc._qsv_grid())
+    assert len([c for c in cmds if "ffv1" in c]) == 1
+    assert len([c for c in cmds if "av1_vaapi" in c]) == 2
+    assert not list(cache.iterdir())
+
+
 # ---- 4K sources get the 4K model, scored at native resolution ----
 def test_4k_source_uses_4k_model_at_native_res(settings, info, plan, tmp_path):
     """vmaf_v0.6.1 is trained for 1080p at 3H. Downscaling a 4K pair to reach it
@@ -6021,7 +6166,7 @@ def test_the_qsv_search_is_two_probes_and_a_chord(settings, info, plan, tmp_path
     enc, _ = _verified_encoder(settings, info, plan, tmp_path)
     qgrid = enc._qsv_grid()
     spent = []
-    def fake(idx, w0, w1, q):
+    def fake(idx, w0, w1, q, shard=None):
         spent.append(q)
         return enc.target + (24.5 - q) * (1.0 + (38 - q) * 0.02), 100.0 - q
     monkeypatch.setattr(enc, "_qsv_score", fake)
@@ -6038,8 +6183,8 @@ def test_the_qsv_search_spends_nothing_when_the_ends_do_not_bracket(
     enc, _ = _verified_encoder(settings, info, plan, tmp_path)
     spent = []
     monkeypatch.setattr(enc, "_qsv_score",
-                        lambda idx, w0, w1, q: (spent.append(q),
-                                                (enc.target - 5.0, 42.0))[1])
+                        lambda idx, w0, w1, q, shard=None: (spent.append(q),
+                                                            (enc.target - 5.0, 42.0))[1])
     monkeypatch.setattr(enc, "_probe_window", lambda a, b: (a, b))
     scores, _ = enc._probe_shot_qsv(0, 0, 120, enc._qsv_grid())
     assert len(spent) == 2

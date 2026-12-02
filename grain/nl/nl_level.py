@@ -53,7 +53,8 @@ def main():
     vismodel_mod.DISPLAY_W, vismodel_mod.DISPLAY_H = A.display_w, A.display_h
 
     t0 = time.time()
-    s = X.probe(A.video)
+    import dvsrc                                # a Dolby Vision P5 source is read (and modelled) as the HDR10 it becomes
+    s = dvsrc.stream_tags(A.video, X.probe(A.video))
     w, h = s["width"], s["height"]
     trc = s.get("color_transfer") or "bt709"
     bt2020 = (s.get("color_space") or "").startswith("bt2020") or trc in ("smpte2084", "arib-std-b67")
@@ -72,8 +73,9 @@ def main():
         import stack_feats as SF
         sf = SF.StackFeatures(X.dev, w, h, trc, bt2020, ppd_scale=disp["ppd"] / M["disp"]["ppd"])
     for t in times:
-        raw = np.frombuffer(subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{t:.3f}", "-i", A.video,
-                                            "-map", "0:v:0", "-frames:v", "6", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"],
+        raw = np.frombuffer(subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *dvsrc.pre(A.video), "-ss", f"{t:.3f}",
+                                            "-i", A.video, "-map", "0:v:0", "-frames:v", "6", *dvsrc.vf(A.video),
+                                            "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"],
                                            capture_output=True).stdout, np.uint16)
         if len(raw) < 6 * fs:
             continue

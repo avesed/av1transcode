@@ -26,6 +26,7 @@ from student_v2 import pack, unpack
 from student_v3 import load_v3, assemble, assemble_fast
 from align import load_spynet, sp_flow, warp
 from mf2f_common import fill, fresh_curve, grain_std, limit_removal
+import dvsrc
 
 SRC, OUT, CK = sys.argv[1], sys.argv[2], sys.argv[3]
 ALPHAS = [float(x) for x in sys.argv[4:]]
@@ -71,6 +72,7 @@ if os.environ.get("COMPILE_SP") == "1":               # SpyNet (its first frames
 s = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                                "stream=width,height,r_frame_rate,color_transfer,color_primaries,color_space,color_range",
                                "-of", "json", SRC], capture_output=True, text=True).stdout)["streams"][0]
+s = dvsrc.stream_tags(SRC, s)          # a P5 source is read as the HDR10 it becomes, and the output tagged so
 w, h = s["width"], s["height"]
 fs = w * h * 3 // 2
 tags = []
@@ -78,7 +80,8 @@ for opt, k in (("-color_primaries", "color_primaries"), ("-color_trc", "color_tr
                ("-color_range", "color_range")):
     if s.get(k):
         tags += [opt, s[k]]
-dec = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-i", SRC, "-map", "0:v:0", "-fps_mode", "passthrough",
+dec = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", *dvsrc.pre(SRC), "-i", SRC, "-map", "0:v:0", *dvsrc.vf(SRC),
+                        "-fps_mode", "passthrough",
                         "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"], stdout=subprocess.PIPE)
 LIMIT = float(os.environ.get("LIMIT", "0"))
 curve = None
@@ -93,7 +96,8 @@ if LIMIT:
     nfr = max(int(dur * rate), 8)
 
     def pair(p):
-        raw = np.frombuffer(subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{p / rate:.4f}", "-i", SRC, "-map", "0:v:0",
+        raw = np.frombuffer(subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *dvsrc.pre(SRC), "-ss", f"{p / rate:.4f}",
+                                            "-i", SRC, "-map", "0:v:0", *dvsrc.vf(SRC),
                                             "-frames:v", "2", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt",
                                             "yuv420p10le", "-"], capture_output=True).stdout, np.uint16)
         return [raw[i * fs:i * fs + w * h].astype(np.float32).reshape(h, w) for i in range(len(raw) // fs)][:2]
