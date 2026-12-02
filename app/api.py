@@ -204,6 +204,7 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
             "concurrency": settings.workers.concurrency,
             "av1an_workers": settings.workers.av1an_workers,
             "prefetch_next": settings.workers.prefetch_next,
+            "prefetch_denoise": settings.workers.prefetch_denoise,
             "active_worker_count": manager.worker_count(),
         }
 
@@ -217,21 +218,24 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
         if av1an_workers < 0:
             raise HTTPException(422, "av1an_workers must be >= 0")
         prefetch_next = body.get("prefetch_next", settings.workers.prefetch_next)
-        if not isinstance(prefetch_next, bool):
-            raise HTTPException(422, "prefetch_next must be true or false")
+        prefetch_denoise = body.get("prefetch_denoise", settings.workers.prefetch_denoise)
+        if not isinstance(prefetch_next, bool) or not isinstance(prefetch_denoise, bool):
+            raise HTTPException(422, "prefetch_next and prefetch_denoise must be true or false")
         # persist (merge keeps delete_source intact)
         config.save_user_settings(settings, {"workers": {
             "concurrency": concurrency, "av1an_workers": av1an_workers, "prefetch_next": prefetch_next,
+            "prefetch_denoise": prefetch_denoise,
         }})
         # apply live
         settings.workers.concurrency = concurrency
         settings.workers.av1an_workers = av1an_workers
         settings.workers.prefetch_next = prefetch_next
+        settings.workers.prefetch_denoise = prefetch_denoise
         manager.set_concurrency(concurrency)
-        logger.info("Updated workers: {}", {"concurrency": concurrency,
-                                            "av1an_workers": av1an_workers, "prefetch_next": prefetch_next})
-        return {"ok": True, "workers": {
-            "concurrency": concurrency, "av1an_workers": av1an_workers, "prefetch_next": prefetch_next}}
+        w = {"concurrency": concurrency, "av1an_workers": av1an_workers, "prefetch_next": prefetch_next,
+             "prefetch_denoise": prefetch_denoise}
+        logger.info("Updated workers: {}", w)
+        return {"ok": True, "workers": w}
 
     # ---------- optimizer engine settings ----------
     @router.get("/settings/optimizer")

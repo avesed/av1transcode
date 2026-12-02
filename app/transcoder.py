@@ -615,6 +615,9 @@ def run_full_transcode(
 # these patterns: dirs.work is a directory the operator configured and may well
 # hold things this program did not put there.
 _WORK_ARTEFACTS = ("av1an_*", "*.dv_p5.mkv", "*.dv_bl.mkv", "*.p5_*.rpu")
+# grain_auto's denoised video, base and timestamps (app/grain.py) - also a base denoised ahead for a job that never
+# ran (app/prefetch.py), ~9 GB at 4K. Not when grain.keep_intermediate asks for the base to be kept.
+_GRAIN_ARTEFACTS = ("*.grain_dn_*.mkv", "*.grain_base_*.mkv", "*.grain_ts_*.txt")
 
 
 def sweep_stale_work(settings: Settings) -> int:
@@ -640,7 +643,8 @@ def sweep_stale_work(settings: Settings) -> int:
     if not work.is_dir():
         return 0
     removed = 0
-    for pattern in _WORK_ARTEFACTS:
+    patterns = _WORK_ARTEFACTS + (() if settings.transcode.grain.keep_intermediate else _GRAIN_ARTEFACTS)
+    for pattern in patterns:
         for path in sorted(work.glob(pattern)):
             try:
                 if path.is_dir():

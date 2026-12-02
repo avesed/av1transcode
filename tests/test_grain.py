@@ -203,6 +203,31 @@ def test_an_analysis_ahead_for_a_p5_source_is_keyed_by_its_rpu_request(settings,
     assert [k["kind"] for k in s.calls] == ["analyse", "analyse"] and "dovi" in s.calls[1]
 
 
+def test_a_base_denoised_ahead_is_what_prepare_hands_the_engine(settings, service, holey_source):
+    """workers.prefetch_denoise: the base built while the job before encoded is the very file prepare() would build
+    (the source's timestamps on the denoised frames), and prepare() hands it over instead of denoising again."""
+    s = service(on=True)
+    rec = grain.denoise_ahead(settings, False, holey_source, None)
+    base = Path(rec["base"])
+    assert base.parent == settings.dirs.work and rec["frames"] == 48
+    assert timestamps(base) == timestamps(holey_source)
+    tmp = []
+    out, ctx = grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, tmp)
+    assert out == base and ctx is not None and base in tmp
+    assert [k["kind"] for k in s.calls] == ["denoise", "analyse"]
+
+
+def test_a_base_denoised_ahead_with_another_model_is_not_used(settings, service, holey_source):
+    s = service(on=True)
+    settings.transcode.grain.model = "v3s2"
+    grain.denoise_ahead(settings, False, holey_source, None)
+    settings.transcode.grain.model = "v3g"
+    out, ctx = grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, [])
+    assert ctx is not None
+    assert [k["kind"] for k in s.calls] == ["denoise", "analyse", "denoise"]
+    assert s.calls[2]["model"] == "v3g"
+
+
 def test_an_unreachable_service_degrades_to_the_plain_encode(settings, holey_source):
     settings.transcode.grain.url = "http://127.0.0.1:9"
     out, ctx = grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, [])

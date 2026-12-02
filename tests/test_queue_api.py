@@ -443,6 +443,21 @@ def test_sweep_removes_what_an_interrupted_job_left(settings):
     assert not (work / "Some Movie.dv_bl.mkv").exists()
 
 
+def test_sweep_removes_grain_leftovers_unless_they_are_kept(settings):
+    """A killed grain_auto job (or a base denoised ahead for a job that never ran) leaves ~9 GB per 4K episode."""
+    from app.transcoder import sweep_stale_work
+
+    work = settings.dirs.work
+    names = ["E01.grain_dn_1796.mkv", "E01.grain_base_1796.mkv", "E01.grain_ts_1796.txt"]
+    for n in names:
+        (work / n).write_bytes(b"x")
+    settings.transcode.grain.keep_intermediate = True
+    assert sweep_stale_work(settings) == 0
+    settings.transcode.grain.keep_intermediate = False
+    assert sweep_stale_work(settings) == 3
+    assert not any((work / n).exists() for n in names)
+
+
 def test_sweep_leaves_everything_else_alone(settings):
     """dirs.work is operator-configured and may hold things we did not put
     there, so the sweep matches only the names this program creates."""

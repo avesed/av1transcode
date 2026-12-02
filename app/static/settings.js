@@ -238,7 +238,7 @@ const changedIn = scope => scope ? scope.querySelectorAll(".field.is-changed").l
 
 function unsavedWorkers() {
   if (!savedWorkers) return 0;
-  return ["concurrency", "av1an_workers", "prefetch_next"].filter(k => $(`w-${k}`).value !== String(savedWorkers[k])).length;
+  return ["concurrency", "av1an_workers", "prefetch_next", "prefetch_denoise"].filter(k => $(`w-${k}`).value !== String(savedWorkers[k])).length;
 }
 const unsavedSafety = () =>
   (savedSafety !== null && $("s-delete_source").value !== String(savedSafety) ? 1 : 0) +
@@ -399,11 +399,13 @@ function loadOk(where) {
 async function loadWorkers() {
   try {
     const w = await api("/api/workers");
-    savedWorkers = { concurrency: w.concurrency, av1an_workers: w.av1an_workers, prefetch_next: w.prefetch_next !== false };
+    savedWorkers = { concurrency: w.concurrency, av1an_workers: w.av1an_workers, prefetch_next: w.prefetch_next !== false,
+                     prefetch_denoise: w.prefetch_denoise === true };
     activeWorkers = w.active_worker_count;
     $("w-concurrency").value = w.concurrency;
     $("w-av1an_workers").value = w.av1an_workers;
     $("w-prefetch_next").value = String(w.prefetch_next !== false);
+    $("w-prefetch_denoise").value = String(w.prefetch_denoise === true);
     readOk("workersForm", "并行处理");
     idleReceipt("workersForm");
   } catch (err) {
@@ -867,15 +869,16 @@ function wire() {
     const btn = e.submitter || $("workersForm").querySelector('[type="submit"]');
     const concurrency = parseInt($("w-concurrency").value, 10), av1an_workers = parseInt($("w-av1an_workers").value, 10);
     const prefetch_next = $("w-prefetch_next").value === "true";
+    const prefetch_denoise = $("w-prefetch_denoise").value === "true";
     if (!concurrency || concurrency < 1) { stick("workersForm", "并行任务数至少为 1", "err"); return; }
     // NaN goes out as JSON null and api.py's int(None) answers 500; an empty
     // box is only possible when the workers load failed and nothing refilled it.
     if (!Number.isInteger(av1an_workers) || av1an_workers < 0) { stick("workersForm", "av1an 切片并行要填 0 或正整数", "err"); return; }
     busy(btn, async () => {
       try {
-        const r = await api("/api/settings/workers", { method: "PUT", json: { concurrency, av1an_workers, prefetch_next } });
+        const r = await api("/api/settings/workers", { method: "PUT", json: { concurrency, av1an_workers, prefetch_next, prefetch_denoise } });
         await loadWorkers();
-        stick("workersForm", `已保存并行设置：${r.workers.concurrency} 个任务，av1an 切片 ${r.workers.av1an_workers || "自动"}，提前准备下一集${r.workers.prefetch_next ? "开" : "关"}`, "ok");
+        stick("workersForm", `已保存并行设置：${r.workers.concurrency} 个任务，av1an 切片 ${r.workers.av1an_workers || "自动"}，提前准备下一集${r.workers.prefetch_next ? "开" : "关"}，提前降噪${r.workers.prefetch_denoise ? "开" : "关"}`, "ok");
       } catch (err) { stick("workersForm", `保存失败：${err.message}`, "err"); }
       refreshMarks();
     });

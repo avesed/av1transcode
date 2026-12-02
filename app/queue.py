@@ -309,8 +309,9 @@ class TranscodeManager:
                     return True
                 return False
 
-            # the job before this one may still be getting it ready
-            prefetch.wait(source, cancel_flag)
+            # the job before this one may still be getting it ready (a denoise ahead can run past its end): the job
+            # shows the step it waits for
+            prefetch.wait(source, cancel_flag, on_stage=stage_cb, on_progress=lambda p: progress_cb(p))
             run_full_transcode(
                 self.settings, info, plan, source, out, log_path,
                 progress_cb=progress_cb, cancel_flag=cancel_flag, stage_cb=stage_cb,

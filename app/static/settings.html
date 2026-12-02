@@ -238,6 +238,14 @@
           </select></div>
           <p class="field__help">当前集进入编码阶段后，提前做下一集的 RPU 提取、噪点分析和切镜头（要降噪的集不提前切镜头）。只在并行任务数为 1 时生效，4K 每集约省 10–16 分钟。</p>
         </div>
+        <div class="field" id="f-prefetch_denoise">
+          <label class="field__label" for="w-prefetch_denoise">下一集也提前降噪 <code class="field__key">prefetch_denoise</code></label>
+          <div class="field__ctl"><select id="w-prefetch_denoise">
+            <option value="false">关</option>
+            <option value="true">开</option>
+          </select></div>
+          <p class="field__help">要降噪的下一集，在当前集编码时就提前降噪并切镜头。开降噪的 4K 集每集约省 1 小时；代价是当前集编码阶段少约 5 个核（慢约 10%），颗粒合成排在下一集的降噪后面。需要「提前准备下一集」开着、工作盘有 50 GB 空闲。</p>
+        </div>
       </div>
       <div class="btnrow">
         <button type="submit" class="btn">保存并行设置</button>

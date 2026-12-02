@@ -81,13 +81,17 @@ def test_a_job_waits_for_its_own_prefetch_and_only_that(src, tmp_path):
     other = tmp_path / "other.mkv"
     other.write_bytes(b"o")
     assert prefetch.wait(other) is False
-    ev = threading.Event()
+    b = prefetch._Busy()
+    b.stage, b.progress = "denoising", 0.42
     with prefetch._busy_lock:
-        prefetch._busy[os.path.realpath(src)] = ev
+        prefetch._busy[os.path.realpath(src)] = b
     try:
-        threading.Timer(0.3, ev.set).start()
+        threading.Timer(2.5, b.done.set).start()
+        seen = []
         t0 = time.monotonic()
-        assert prefetch.wait(src) is True and time.monotonic() - t0 >= 0.25
+        assert prefetch.wait(src, on_stage=lambda st: seen.append(st), on_progress=lambda p: seen.append(p)) is True
+        assert time.monotonic() - t0 >= 2.4
+        assert seen[:2] == ["denoising", 42.0]            # the job shows the step it waits for
     finally:
         with prefetch._busy_lock:
             prefetch._busy.pop(os.path.realpath(src), None)
@@ -95,8 +99,9 @@ def test_a_job_waits_for_its_own_prefetch_and_only_that(src, tmp_path):
 
 # ---- what is done ahead ------------------------------------------------------------------------------------------
 
-def _steps(settings, monkeypatch, *, dv=None, p5=False, grain_auto=True, force=False, decision=None, skip=False):
-    """prepare() with every step faked: the list records which ran."""
+def _steps(settings, monkeypatch, *, dv=None, p5=False, grain_auto=True, force=False, decision=None, skip=False,
+           denoise_ahead=False, denoised=True):
+    """prepare() with every step faked: the list records which ran (scdet with what it read)."""
     from app import analyzer, decisions, dovi, grain
 
     calls = []
@@ -118,11 +123,21 @@ def _steps(settings, monkeypatch, *, dv=None, p5=False, grain_auto=True, force=F
         calls.append("grain")
         return decision
 
-    def scdet(_s, _info, _plan, _src, _cancel):
-        calls.append("scdet")
+    def scdet(_s, _info, _plan, read, _cancel):
+        calls.append("scdet" if Path(read).name == "S01E04.mkv" else f"scdet {Path(read).name}")
         return True
+
+    def denoise(_s, _p5, _src, _log, _cancel, progress=None):
+        calls.append("denoise")
+        if progress:
+            progress(0.5)
+        return {"base": str(settings.dirs.work / "S01E04.grain_base_1.mkv"), "frames": 100, "seconds": 9} \
+            if denoised else None
+    settings.workers.prefetch_denoise = denoise_ahead
+    monkeypatch.setattr(prefetch, "room", lambda s: True)        # the work volume's free space: see its own test
     monkeypatch.setattr(dovi, "extract_rpu", extract)
     monkeypatch.setattr(grain, "analyse_ahead", analyse)
+    monkeypatch.setattr(grain, "denoise_ahead", denoise)
     monkeypatch.setattr(opt, "scdet_ahead", scdet)
     return calls
 
@@ -134,6 +149,12 @@ def _steps(settings, monkeypatch, *, dv=None, p5=False, grain_auto=True, force=F
     (dict(decision=None), ["grain"], 0),                                   # no analysis: the input is not known
     (dict(grain_auto=False), ["scdet"], 1),
     (dict(dv=5, p5=True, grain_auto=False, skip=True), [], 0),
+    # the denoise ahead, and the scene detection on what it made
+    (dict(dv=5, p5=True, decision={"on": True}, denoise_ahead=True),
+     ["rpu", "grain", "denoise", "scdet S01E04.grain_base_1.mkv"], 4),
+    (dict(decision={"on": False}, force=True, denoise_ahead=True), ["grain", "denoise", "scdet S01E04.grain_base_1.mkv"], 3),
+    (dict(decision={"on": True}, denoise_ahead=True, denoised=False), ["grain", "denoise"], 1),
+    (dict(decision={"on": False}, denoise_ahead=True), ["grain", "scdet"], 2),      # nothing to denoise
 ])
 def test_what_is_done_ahead(settings, monkeypatch, src, case, want, results):
     calls = _steps(settings, monkeypatch, **case)
@@ -142,6 +163,34 @@ def test_what_is_done_ahead(settings, monkeypatch, src, case, want, results):
     assert len(done) == results
     if "rpu" in want:
         assert prefetch.take_rpu(settings, src, case["dv"], src.with_suffix(".rpu"))
+
+
+def test_no_denoise_ahead_without_room_on_the_work_volume(settings, monkeypatch, src):
+    calls = _steps(settings, monkeypatch, decision={"on": True}, denoise_ahead=True)
+    monkeypatch.setattr(prefetch, "room", lambda s: False)
+    prefetch.prepare(settings, src, "4k", None, None, lambda: False)
+    assert calls == ["grain"]
+
+
+def test_the_prefetch_says_which_step_it_is_at(settings, monkeypatch, src):
+    _steps(settings, monkeypatch, dv=5, p5=True, decision={"on": True}, denoise_ahead=True)
+    seen = []
+    prefetch.prepare(settings, src, "4k", None, None, lambda: False, lambda st, p: seen.append((st, p)))
+    assert [st for st, _ in seen] == ["analyzing", "grain_analyse", "denoising", "denoising", "scenedetect"]
+    assert ("denoising", 0.5) in seen
+
+
+def test_a_base_denoised_ahead_that_nobody_took_is_removed(settings, src):
+    base = settings.dirs.work / "S01E04.grain_base_7.mkv"
+    base.write_bytes(b"b" * 10)
+    prefetch.put_json(settings, "grain_denoise", prefetch.key(src, "grain_denoise", {}), {"base": str(base)})
+    prefetch.sweep(settings)
+    assert base.exists()                                          # still fresh: a job may take it
+    rec = next(prefetch.cache_dir(settings).glob("grain_denoise-*.json"))
+    old = time.time() - prefetch.MAX_AGE_S - 1
+    os.utime(rec, (old, old))
+    prefetch.sweep(settings)
+    assert not base.exists() and not rec.exists()
 
 
 def test_a_cancelled_job_stops_its_prefetch_between_steps(settings, monkeypatch, src):
@@ -250,7 +299,7 @@ def test_the_next_pending_job_is_got_ready_once_and_only_with_one_worker(setting
         got = []
         done = threading.Event()
 
-        def prepare(_s, source, preset, overrides, log_path, cancel):
+        def prepare(_s, source, preset, overrides, log_path, cancel, note=None):
             got.append((Path(source).name, preset, log_path.name))
             done.set()
             return ["scene detection"]
@@ -290,7 +339,8 @@ def test_the_encode_phase_starts_the_prefetch_and_the_next_job_waits_for_it(sett
             skip=False, skip_reason="", rpu_path=None, output_path=tmp_path / "out.mkv"))
         events = []
         monkeypatch.setattr(manager._prefetch, "kick", lambda j: events.append(("kick", j)))
-        monkeypatch.setattr(queue_mod.prefetch, "wait", lambda s, c=None: events.append(("wait", Path(s).name)))
+        monkeypatch.setattr(queue_mod.prefetch, "wait",
+                            lambda s, c=None, **_k: events.append(("wait", Path(s).name)))
 
         def run(*_a, stage_cb=None, **_k):
             events.append(("run",))

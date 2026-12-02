@@ -12,8 +12,14 @@ profile for the RPU, the request for the grain analysis, the whole list of scdet
 key that does not match is a miss, never a wrong answer. The directory is emptied when the app starts, so a result
 never outlives the code and settings that made it, and one left unused expires after MAX_AGE_S.
 
-Scene detection is only done ahead when the engine will read the source itself. When grain_auto denoises, the engine
-detects shots on the denoised intermediate, which exists only once the job runs.
+Scene detection is done on what the engine will read: the source, or - when grain_auto denoises it and the denoise is
+done ahead too (workers.prefetch_denoise, off by default) - the denoised base. Without the denoise ahead, a source that
+will be denoised gets no scene detection ahead: its base exists only once the job runs.
+
+The denoise ahead (measured 12-02: ~5 cores, 8 GB, ~94 KB/frame of AV1 intermediate, 85-90 min for a 4K episode, the
+card the limit) overlaps the encode phase it runs beside by 60-75 minutes, for ~10% of that phase's CPU. The grain
+service runs one job at a time, so the running job's grain synthesis waits behind it; that costs the running job,
+not the queue, because the next job then starts with its denoise done. It needs MIN_FREE_GB on the work volume.
 
 Only with one worker (workers.concurrency 1): with more, the next pending job starts as soon as a worker is free and
 there is nothing to get ahead of. workers.prefetch_next turns it off.
@@ -36,9 +42,22 @@ MAX_AGE_S = 12 * 3600.0
 WAIT_S = 3 * 3600.0
 # how often a prefetch asks the store whether its job is still wanted
 _POLL_S = 2.0
+# free space the work volume must have before a denoise ahead starts: its intermediate and base (~9 GB each at 4K
+# for a while), beside the running job's own base, shot encodes and probes
+MIN_FREE_GB = 50.0
+
+
+class _Busy:
+    """A source being prefetched: done is set when it ends; stage/progress say what it is at (for a job that waits)."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.stage = ""
+        self.progress = 0.0
+
 
 _busy_lock = threading.Lock()
-_busy: Dict[str, threading.Event] = {}            # real path of a source being prefetched -> set when it is done
+_busy: Dict[str, _Busy] = {}                      # real path of a source being prefetched
 
 
 def cache_dir(settings) -> Path:
@@ -140,27 +159,69 @@ def clear(settings) -> None:
     shutil.rmtree(cache_dir(settings), ignore_errors=True)
 
 
-def wait(source, cancel_flag: Optional[Callable[[], bool]] = None, timeout: float = WAIT_S) -> bool:
+def wait(source, cancel_flag: Optional[Callable[[], bool]] = None, timeout: float = WAIT_S,
+         on_stage: Optional[Callable[[str], None]] = None,
+         on_progress: Optional[Callable[[float], None]] = None) -> bool:
     """Block while source's prefetch is still running, so the job does not do the same steps beside it. True when
-    there was one to wait for."""
+    there was one to wait for. on_stage / on_progress (0..100) follow the step it is at, so the job shows it."""
     with _busy_lock:
-        ev = _busy.get(os.path.realpath(source))
-    if ev is None:
+        b = _busy.get(os.path.realpath(source))
+    if b is None:
         return False
-    logger.info("prefetch: {} is still being got ready; the job waits for it", Path(source).name)
-    t0 = time.monotonic()
-    while not ev.wait(2.0):
+    logger.info("prefetch: {} is still being got ready ({}); the job waits for it", Path(source).name,
+                b.stage or "starting")
+    t0, shown = time.monotonic(), None
+    while not b.done.wait(2.0):
+        if b.stage and b.stage != shown and on_stage is not None:
+            shown = b.stage
+            on_stage(b.stage)
+        if on_progress is not None:
+            on_progress(round(b.progress * 100, 1))
         if (cancel_flag is not None and cancel_flag()) or time.monotonic() - t0 > timeout:
             break
     return True
 
 
+def room(settings) -> bool:
+    """Whether the work volume has MIN_FREE_GB free for a denoise ahead."""
+    try:
+        return shutil.disk_usage(settings.dirs.work).free >= MIN_FREE_GB * 1024 ** 3
+    except OSError:
+        return False
+
+
+def sweep(settings) -> None:
+    """Drop what no job took: results past MAX_AGE_S, and the denoised bases their records point at (those live in
+    the work directory itself, where the job reads them in place)."""
+    d = cache_dir(settings)
+    if not d.is_dir():
+        return
+    for p in d.iterdir():
+        if p.is_dir() or _fresh(p):
+            continue
+        if p.name.startswith("grain_denoise-") and p.suffix == ".json":
+            try:
+                base = Path(json.loads(p.read_text()).get("base") or "")
+                if base.name and base.parent == Path(settings.dirs.work):
+                    base.unlink(missing_ok=True)
+                    logger.info("prefetch: {} was denoised ahead for a job that never took it; removed", base.name)
+            except (OSError, ValueError, AttributeError):
+                pass
+        p.unlink(missing_ok=True)
+
+
 def prepare(settings, source: Path, preset: str, overrides: Optional[dict], log_path: Optional[Path],
-            cancel: Callable[[], bool]) -> List[str]:
-    """Run, for one job, the steps that can go ahead; their results go into the cache. -> what was done."""
+            cancel: Callable[[], bool], note: Optional[Callable[[str, float], None]] = None) -> List[str]:
+    """Run, for one job, the steps that can go ahead; their results go into the cache. -> what was done.
+    note(stage, progress 0..1) follows the step at hand."""
     from app import analyzer, decisions, dovi    # local imports: the queue imports this module
 
+    def at(stage: str, progress: float = 0.0) -> None:
+        if note is not None:
+            note(stage, progress)
+
     done: List[str] = []
+    at("analyzing")
     info = analyzer.analyze(settings, str(source))
     if info is None:
         return done
@@ -184,27 +245,41 @@ def prepare(settings, source: Path, preset: str, overrides: Optional[dict], log_
     if cancel():
         return done
 
-    # grain_auto's analysis (the grain service, on the card)
-    denoise = False
+    # grain_auto's analysis (the grain service, on the card), and the denoise when asked for
+    engine_input: Optional[Path] = source
     if video.grain_auto and video.engine == "optimizer":
         from app import grain
 
+        at("grain_analyse")
         dec = grain.analyse_ahead(settings, bool(plan.p5), source, log_path, cancel)
         if dec is None:
-            denoise = True                       # not known: the engine's input is not known either
+            engine_input = None                  # not known: the engine's input is not known either
         else:
-            denoise = bool(dec.get("on") or video.grain_force)
             done.append(f"grain analysis ({'on' if dec.get('on') else 'off'})")
+            if dec.get("on") or video.grain_force:
+                engine_input = None              # the denoised base, which does not exist yet
+                want = bool(getattr(settings.workers, "prefetch_denoise", False)) and not cancel()
+                if want and not room(settings):
+                    logger.info("prefetch: {} not denoised ahead: under {:.0f} GB free on the work volume",
+                                source.name, MIN_FREE_GB)
+                elif want:
+                    at("denoising")
+                    rec = grain.denoise_ahead(settings, bool(plan.p5), source, log_path, cancel,
+                                              lambda p: at("denoising", p))
+                    if rec is not None:
+                        done.append(f"denoise ({rec.get('frames')} frames, {rec.get('seconds')} s)")
+                        engine_input = Path(rec["base"])
     if cancel():
         return done
 
-    # scene detection, when the engine will read the source itself
-    if video.engine == "optimizer" and not denoise \
+    # scene detection, on what the engine will read
+    if video.engine == "optimizer" and engine_input is not None \
             and (settings.transcode.optimizer.scenedetect_engine or "scdet").lower() == "scdet":
         from app import optimizer
 
-        if optimizer.scdet_ahead(settings, info, plan, source, cancel):
-            done.append("scene detection")
+        at("scenedetect")
+        if optimizer.scdet_ahead(settings, info, plan, engine_input, cancel):
+            done.append("scene detection" + (" (denoised)" if engine_input != source else ""))
     return done
 
 
@@ -243,10 +318,13 @@ class Prefetcher:
 
         source = Path(job["source"])
         rp = os.path.realpath(source)
-        ev = threading.Event()
+        b = _Busy()
         with _busy_lock:
-            _busy[rp] = ev
+            _busy[rp] = b
         polled = [0.0, False]
+
+        def note(stage: str, progress: float) -> None:
+            b.stage, b.progress = stage, progress
 
         def cancel() -> bool:
             if self._stop.is_set():
@@ -263,8 +341,10 @@ class Prefetcher:
         try:
             params = db.loads(job.get("params")) or {}
             log_path = self.settings.dirs.logs / f"job_{job['id']}.log"
+            sweep(self.settings)
             logger.info("prefetch: getting {} ready while the running job encodes", source.name)
-            done = prepare(self.settings, source, job.get("preset") or "", params.get("overrides"), log_path, cancel)
+            done = prepare(self.settings, source, job.get("preset") or "", params.get("overrides"), log_path, cancel,
+                           note)
             logger.info("prefetch: {} {} in {:.0f} s: {}", source.name,
                         "stopped" if cancel() else "ready", time.monotonic() - t0,
                         ", ".join(done) or "nothing to do ahead")
@@ -273,7 +353,7 @@ class Prefetcher:
         finally:
             with _busy_lock:
                 _busy.pop(rp, None)
-            ev.set()
+            b.done.set()
 
     def stop(self) -> None:
         self._stop.set()

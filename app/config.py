@@ -40,6 +40,10 @@ class Workers(BaseModel):
     # With one worker: while a job encodes, run the next pending job's RPU extraction, grain_auto analysis and
     # scene detection (app/prefetch.py) - 10-16 min per 4K episode that otherwise ran with the CPU idle
     prefetch_next: bool = True
+    # ...and, for a source grain_auto will denoise, the denoise itself (the grain service, ~85-90 min of the card for a
+    # 4K episode) and the scene detection on its result. Off until it has been watched on production: it shares the
+    # card with the running job's encode phase and puts that job's grain synthesis behind it
+    prefetch_denoise: bool = False
 
 
 class Watcher(BaseModel):
@@ -1097,6 +1101,8 @@ def load_settings(config_path: Optional[Path] = None) -> Settings:
             pass
     if isinstance(user_workers.get("prefetch_next"), bool):
         settings.workers.prefetch_next = user_workers["prefetch_next"]
+    if isinstance(user_workers.get("prefetch_denoise"), bool):
+        settings.workers.prefetch_denoise = user_workers["prefetch_denoise"]
     if "delete_source" in usettings and isinstance(usettings["delete_source"], bool):
         settings.transcode.delete_source = usettings["delete_source"]
     if "carry_subtitles" in usettings and isinstance(usettings["carry_subtitles"], bool):

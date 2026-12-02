@@ -456,14 +456,54 @@ def prepare(settings: Settings, info: MediaInfo, video: VideoParams, p5: bool, e
         return encode_input, None
 
     stage("denoising")
-    ns = time.time_ns()
-    dn = work_dir / f"{info.path.stem}.grain_dn_{ns}.mkv"
-    base = work_dir / f"{info.path.stem}.grain_base_{ns}.mkv"
-    ts = work_dir / f"{info.path.stem}.grain_ts_{ns}.txt"
-    tmp_files += [dn, ts] + ([] if cfg.keep_intermediate else [base])
+    dn_params = _denoise_params(settings, dovi)
+    ahead = prefetch.take_json(settings, "grain_denoise", _denoise_key(encode_input, dn_params))
+    base = Path(ahead["base"]) if isinstance(ahead, dict) and ahead.get("base") else None
+    if base is not None and base.is_file() and base.stat().st_size > 0:
+        if not cfg.keep_intermediate:
+            tmp_files.append(base)
+        jlog.say("INFO", "grain_auto: {} was denoised ahead, while the previous job encoded: {} frames with {} in "
+                 "{} s -> {}{}", info.path.name, ahead.get("frames"), ahead.get("model"), ahead.get("seconds"),
+                 base.name, " (HDR10 metadata carried over)" if ahead.get("hdr") else "")
+        return base, GrainContext(svc, encode_input, dec, float(video.grain_strength), dovi or None)
     t0 = time.monotonic()
     try:
-        r = svc.run("denoise", {"source": str(encode_input), "out": str(dn), "model": cfg.model, **dovi}, prog,
+        base, n_dn, model, hdr = _denoised_base(settings, info.path.stem, svc, encode_input, work_dir, dovi, prog,
+                                                cancel_flag, tmp_files)
+    except GrainError as e:
+        if cancel_flag is not None and cancel_flag():
+            raise
+        jlog.say("WARNING", "grain_auto: denoising failed, encoding {} as it is: {}", info.path.name, e)
+        return encode_input, None
+    jlog.say("INFO", "grain_auto: {} frames denoised with {} in {:.0f} s -> {}{}", n_dn, model,
+             time.monotonic() - t0, base.name, " (HDR10 metadata carried over)" if hdr else "")
+    return base, GrainContext(svc, encode_input, dec, float(video.grain_strength), dovi or None)
+
+
+def _denoise_params(settings: Settings, dovi: dict) -> dict:
+    """What a denoise request says besides its source and output - and so what keys one done ahead."""
+    return {"model": settings.transcode.grain.model, **dovi}
+
+
+def _denoise_key(source: Path, params: dict) -> Optional[str]:
+    from app import prefetch
+
+    return prefetch.key(source, "grain_denoise", params)
+
+
+def _denoised_base(settings: Settings, stem: str, svc: "GrainService", encode_input: Path, work_dir: Path,
+                   dovi: dict, prog: Optional[Callable[[float], None]], cancel_flag: Optional[Callable[[], bool]],
+                   tmp_files: List[Path]) -> Tuple[Path, int, Optional[str], bool]:
+    """Denoise encode_input on the service and give the result the source's own frame timestamps, frame rate and
+    HDR10 metadata: what the engine reads. -> (base, frames, model, HDR10 carried over). Raises GrainError, and
+    leaves nothing behind then; tmp_files gets the working files (and the base, unless keep_intermediate)."""
+    ns = time.time_ns()
+    dn = work_dir / f"{stem}.grain_dn_{ns}.mkv"
+    base = work_dir / f"{stem}.grain_base_{ns}.mkv"
+    ts = work_dir / f"{stem}.grain_ts_{ns}.txt"
+    tmp_files += [dn, ts] + ([] if settings.transcode.grain.keep_intermediate else [base])
+    try:
+        r = svc.run("denoise", {"source": str(encode_input), "out": str(dn), **_denoise_params(settings, dovi)}, prog,
                     cancel_flag)
         if not _dovi_confirmed(r, dovi):
             raise GrainError("the service denoised without applying the Dolby Vision RPU")
@@ -477,16 +517,34 @@ def prepare(settings: Settings, info: MediaInfo, video: VideoParams, p5: bool, e
              "mkvmerge timestamps")
         _set_frame_rate(settings, base, _rate(settings, encode_input))
         hdr = _copy_hdr10(settings, encode_input, base)
-    except GrainError as e:
+    except GrainError:
         _unlink(dn, base, ts)
-        if cancel_flag is not None and cancel_flag():
-            raise
-        jlog.say("WARNING", "grain_auto: denoising failed, encoding {} as it is: {}", info.path.name, e)
-        return encode_input, None
+        raise
     _unlink(dn, ts)
-    jlog.say("INFO", "grain_auto: {} frames denoised with {} in {:.0f} s -> {}{}", n_dn, r.get("model"),
-             time.monotonic() - t0, base.name, " (HDR10 metadata carried over)" if hdr else "")
-    return base, GrainContext(svc, encode_input, dec, float(video.grain_strength), dovi or None)
+    return base, n_dn, r.get("model"), hdr
+
+
+def denoise_ahead(settings: Settings, p5: bool, source: Path, log_path: Optional[Path],
+                  cancel_flag: Optional[Callable[[], bool]] = None,
+                  progress_cb: Optional[Callable[[float], None]] = None) -> Optional[dict]:
+    """The denoised base of a job that has not started, built while the job before it encodes (app/prefetch.py,
+    workers.prefetch_denoise): the very file prepare() would build, in the work directory, recorded for prepare() to
+    take. -> the record, or None when it could not be had (prepare() then denoises itself)."""
+    from app import prefetch
+
+    cfg = settings.transcode.grain
+    dovi = _dovi_params(settings, p5)
+    svc = GrainService(cfg.url, cfg.timeout_hours * 3600, log_path=log_path)
+    t0 = time.monotonic()
+    try:
+        base, n, model, hdr = _denoised_base(settings, Path(source).stem, svc, Path(source), settings.dirs.work, dovi,
+                                             progress_cb, cancel_flag, [])
+    except GrainError as e:
+        logger.info("prefetch: {} not denoised ahead: {}", Path(source).name, e)
+        return None
+    rec = {"base": str(base), "frames": n, "model": model, "hdr": hdr, "seconds": round(time.monotonic() - t0)}
+    prefetch.put_json(settings, "grain_denoise", _denoise_key(Path(source), _denoise_params(settings, dovi)), rec)
+    return rec
 
 
 def finish(settings: Settings, ctx: GrainContext, output: Path, shots: Sequence[int], work_dir: Path,
