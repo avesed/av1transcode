@@ -31,21 +31,71 @@ def test_kernel_lines_are_sorted_into_wedged_errors_and_noise():
     assert [gw.classify(line, PDEV) for line in QUIET] == [None] * len(QUIET)
 
 
+def _ok_at(h, t):
+    h.test_started(t)
+    h.test_done(t, True, "", t + 2)
+
+
 def test_an_error_keeps_the_gpu_out_until_the_cooloff_and_a_later_test():
     h = gw.Health(0.0)
     assert h.state(1.0)[0] == "starting" and h.test_due(1.0, 600)
-    h.test_started(1.0)
-    h.test_done(1.0, True, "", 3.0)
+    _ok_at(h, 1.0)
     assert h.state(4.0) == ("ok", "")
     h.kernel("error", RESET, 100.0)
-    assert h.state(101.0)[0] == "degraded"
-    assert not h.test_due(200.0, 600)                       # still in the cool-off
-    assert h.state(100.0 + gw.COOLOFF_S + 1)[0] == "degraded"   # cooled off, but nothing has passed since
-    t = 100.0 + gw.COOLOFF_S + 61
-    assert h.test_due(t, 600)
-    h.test_started(t)
-    h.test_done(t, True, "", t + 2)
-    assert h.state(t + 3) == ("ok", "")
+    assert h.cooloff() == gw.BACKOFF_S[0] == 1.0             # a card that was quiet: one second
+    assert h.state(100.5)[0] == "degraded" and not h.test_due(100.5, 600)
+    assert h.state(101.5)[0] == "degraded"                  # cooled off, but nothing has passed since
+    assert h.test_due(101.5, 600)
+    _ok_at(h, 101.5)
+    assert h.state(104.0) == ("ok", "")
+
+
+def test_a_test_that_passed_before_a_later_line_of_the_same_reset_does_not_count():
+    h = gw.Health(0.0)
+    _ok_at(h, 1.0)
+    h.kernel("error", TIMEDOUT, 100.0)
+    _ok_at(h, 101.0)                                        # started inside the burst
+    h.kernel("error", RESET, 129.0)                         # "exec queue reset detected" ~30 s later: same incident
+    assert h.cooloff() == 1.0                               # ... so the backoff did not step up
+    assert h.state(131.5)[0] == "degraded"                  # the 101 s pass predates this line
+    assert h.test_due(130.0, 600)
+    _ok_at(h, 130.0)
+    assert h.state(132.5) == ("ok", "")
+
+
+def test_the_cooloff_backs_off_tenfold_up_to_ten_minutes_and_resets_after_a_quiet_spell():
+    h = gw.Health(0.0)
+    _ok_at(h, 1.0)
+    t, seen = 100.0, []
+    for _ in range(6):                                      # an incident every five minutes, each recovered
+        h.kernel("error", RESET, t)
+        seen.append(h.cooloff())
+        assert not h.test_due(t + h.cooloff() - 0.5, 600)
+        _ok_at(h, t + h.cooloff())
+        assert h.state(t + h.cooloff() + 3) == ("ok", "")
+        t += 300.0
+    assert seen == [1.0, 10.0, 100.0, 600.0, 600.0, 600.0]
+    t += gw.QUIET_S                                         # half an hour without trouble
+    h.kernel("error", RESET, t)
+    assert h.cooloff() == 1.0
+
+
+def test_failed_tests_after_an_error_are_retried_on_the_backoff():
+    h = gw.Health(0.0)
+    _ok_at(h, 1.0)
+    h.kernel("error", RESET, 100.0)
+    tested = []
+    t = 100.0
+    for _ in range(4):
+        while not h.test_due(t, 600):
+            t += 0.5
+        tested.append(t)
+        h.test_started(t)
+        h.test_done(t, False, "VA-API encode: vaInitialize failed", t + 1)
+        assert h.state(t + 1.5)[0] == "down"
+        t += 1
+    # the first test a second after the error, then 10 s, 100 s and 600 s after each failure
+    assert [round(b - a, 1) for a, b in zip([100.0] + [x + 1 for x in tested], tested)] == [1.0, 10.0, 100.0, 600.0]
 
 
 def test_a_wedge_stays_down_until_a_test_passes_after_it():
@@ -57,7 +107,8 @@ def test_a_wedge_stays_down_until_a_test_passes_after_it():
     h.test_started(5000.0)
     h.test_done(5000.0, False, "VA-API encode: vaInitialize failed", 5001.0)
     assert h.state(5002.0) == ("down", "kernel: the device is wedged (needs a rebind)")   # the wedge says more
-    assert h.test_due(5062.0, 600)                          # a failed test is retried once a minute
+    assert not h.test_due(5001.0 + h.cooloff() - 0.5, 600)
+    assert h.test_due(5001.0 + h.cooloff(), 600)            # a failed test is retried on the backoff
     h.test_started(5062.0)
     h.test_done(5062.0, True, "", 5064.0)                   # the rebind happened
     assert h.state(5065.0) == ("ok", "")

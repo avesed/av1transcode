@@ -43,8 +43,17 @@ LOOP_S = 1.0
 STALE_S = 15.0
 # a test that has not finished after this long is a failed test - the 10-16 hang was a read that never returned
 TEST_HUNG_S = 180.0
-# kernel errors on this card keep the GPU out of use for at least this long, and until a later test passes
-COOLOFF_S = 600.0
+# kernel errors on this card keep the GPU out of use for a cool-off, and until a test that started after the last of
+# them passes. The cool-off backs off (owner 2026-12-02: "失败后1s再试然后10s这样指数退避到10分钟"): an incident on a
+# card that has been quiet for QUIET_S waits BACKOFF_S[0]; every further incident inside QUIET_S of the last trouble,
+# and every failed test, moves one step up, to 10 minutes at most. It used to be a flat 10 minutes: on 12-02 the GT
+# resets that cost four probe phases 10-14 minutes of the card each were over in 12 ms ("reset done").
+# Error lines closer together than BURST_S are one incident - one reset logs a burst over ~30 s ("Timedout job" lines,
+# then "exec queue reset detected") - and only move the cool-off's start, not its length.
+BACKOFF_S = (1.0, 10.0, 100.0, 600.0)
+COOLOFF_S = BACKOFF_S[-1]
+BURST_S = 60.0
+QUIET_S = 1800.0
 RESTART_EVERY_S = 600.0
 # how long usable() waits for a fresh watcher's first verdict
 SETTLE_S = 90.0
@@ -207,8 +216,23 @@ class Health:
         self.test_pass_started: Optional[float] = None    # start time of the latest passing test
         self.test_fail: Optional[Tuple[float, str]] = None
         self.test_running_since: Optional[float] = None
+        self.level = 0                                    # index into BACKOFF_S
+        self.trouble_at: Optional[float] = None           # the last error line or failed test
+
+    def cooloff(self) -> float:
+        return BACKOFF_S[self.level]
+
+    def _trouble(self, now: float, step: bool) -> None:
+        """Note trouble at now. step: it starts something new (an incident, a failed test) - one step up the backoff
+        while the card has had trouble within QUIET_S, else back to the first step."""
+        if step:
+            calm = self.trouble_at is None or now - self.trouble_at >= QUIET_S
+            self.level = 0 if calm else min(self.level + 1, len(BACKOFF_S) - 1)
+        self.trouble_at = now
 
     def kernel(self, kind: str, line: str, now: float) -> None:
+        new = self.last_error_at is None or now - self.last_error_at > BURST_S
+        self._trouble(now, new)
         self.last_error_at, self.last_error = now, line.strip()[-200:]
         if kind == "wedged":
             self.wedged_at = now
@@ -222,6 +246,7 @@ class Health:
             self.test_pass_started, self.test_fail = started, None
         else:
             self.test_fail = (now, why)
+            self._trouble(now, True)
 
     def state(self, now: float) -> Tuple[str, str]:
         if self.test_running_since is not None and now - self.test_running_since > TEST_HUNG_S:
@@ -233,7 +258,7 @@ class Health:
         if self.test_fail is not None:
             return "down", f"GPU test failed: {self.test_fail[1]}"
         if self.last_error_at is not None:
-            if now - self.last_error_at < COOLOFF_S or not passed_after(self.last_error_at):
+            if now - self.last_error_at < self.cooloff() or not passed_after(self.last_error_at):
                 return "degraded", f"kernel: {self.last_error}"
         if self.test_pass_started is None:
             return "starting", "no GPU test has passed yet"
@@ -245,11 +270,13 @@ class Health:
         if self.test_pass_started is None and self.test_fail is None:
             return True                                   # the first one, straight away
         last = max(self.test_pass_started or 0.0, self.test_fail[0] if self.test_fail else 0.0)
-        if self.last_error_at is not None and now - self.last_error_at >= COOLOFF_S \
-                and (self.test_pass_started is None or self.test_pass_started <= self.last_error_at):
-            return now - last >= 60.0                     # after an error: re-test once a minute past the cool-off
+        if self.last_error_at is not None and (self.test_pass_started is None
+                                               or self.test_pass_started <= self.last_error_at):
+            # after an error: the first test once the cool-off is over, then one per (backed-off) cool-off while
+            # they fail
+            return now - max(last, self.last_error_at) >= self.cooloff()
         if self.test_fail is not None:
-            return now - last >= 60.0
+            return now - last >= self.cooloff()
         return now - last >= every
 
 
@@ -334,7 +361,7 @@ def child_main(argv: Optional[List[str]] = None) -> None:
             state, why = h.state(now)
             snap = {"last_error_at": h.last_error_at, "last_error": h.last_error, "wedged_at": h.wedged_at,
                     "test_pass_started": h.test_pass_started, "test_fail": h.test_fail,
-                    "test_running_since": h.test_running_since}
+                    "test_running_since": h.test_running_since, "cooloff_s": h.cooloff()}
         vram = drm_vram_used_mb(pdev)                     # the read that hung on 10-16: here, it stops the heartbeat
         seq += 1
         _write(a.out, {"pid": os.getpid(), "t": time.time(), "seq": seq, "state": state, "why": why,
@@ -471,7 +498,7 @@ def active() -> bool:
     return _WATCH is not None
 
 
-def wait_usable(cancel_flag: Optional[Callable[[], bool]], what: str, poll: float = 30.0) -> None:
+def wait_usable(cancel_flag: Optional[Callable[[], bool]], what: str, poll: float = 5.0) -> None:
     """Block until the GPU is usable (grain_auto's steps, owner 2026-10-16: "等 GPU 恢复"); a cancel ends the wait."""
     ok, why = gpu_usable()
     if ok:
