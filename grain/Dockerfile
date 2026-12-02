@@ -7,8 +7,14 @@
 # release, with the engine's hevc patch (zcdec/build.sh; the tarball comes from GitHub, so the build needs network).
 # The weights are not in git: put v3g.pt, v3s2.pt, s32v2.pt, spynet.pt and v3g_mid_u8.pt2 (v3g's int8 middle:
 # quantize_int8.py v3g.pt CAPTURES v3g_mid_u8.pt2 mid) into grain/weights/ first, then
-#   docker build --build-arg BASE=av1t-cvvdp:<tag> -t av1t-grain:<commit> grain/
+#   docker build --build-arg BASE=av1t-cvvdp:<tag> --build-arg ENGINE=av1t:gpu-<commit> -t av1t-grain:<commit> grain/
+# ENGINE: the engine image whose ffmpeg the service runs. The base carries the ffmpeg of the engine it was built on;
+# ffmpeg is static in libav*, so its two binaries are all a newer engine's fixes take (2026-12-02: Vulkan downloads,
+# which the DV P5 reads go through, 7 -> 49 fps) - no rebuild of the torch base.
 ARG BASE=av1t-cvvdp:latest
+ARG ENGINE=ghcr.io/avesed/av1transcode:gpu
+FROM ${ENGINE} AS engine
+
 FROM grav1synth:local AS g
 RUN mkdir -p /out/lib && cp /usr/local/bin/grav1synth /out/ && \
     ldd /usr/local/bin/grav1synth | awk '/=> \// {print $3}' \
@@ -25,6 +31,7 @@ COPY --from=zcdec /build/zcdec/zcdec /usr/local/bin/zcdec
 RUN /opt/cvvdp/bin/pip install --no-cache-dir torchao==0.18.0      # the int8 middle (int8_net.py, quantize_int8.py)
 RUN printf '#!/bin/sh\nLD_LIBRARY_PATH=/opt/grav1synth/lib exec /opt/grav1synth/grav1synth "$@"\n' > /usr/local/bin/grav1synth \
     && chmod +x /usr/local/bin/grav1synth
+COPY --from=engine /usr/local/bin/ffmpeg-real /usr/local/bin/ffprobe /usr/local/bin/
 COPY . /grain
 # the weights are not in git (see the top): an image without them builds fine and then fails every analysis, which
 # grain_auto degrades to a plain encode without grain (the first build of av1t-grain:8e517ef, 2026-10-19)

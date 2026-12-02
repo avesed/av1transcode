@@ -210,3 +210,32 @@ the four patches above, and `hevcdec.c` compiles without warnings. That the
 keep path is taken at the end splices, that the segfault stops, and that the
 kept context decodes the same frames as software still needs a run on the
 card.
+
+## `ffmpeg-n9.0.1-vulkan-download-via-gpu-copy.patch`
+
+`hwcontext_vulkan` uses `VK_EXT_host_image_copy` for every transfer once the
+device has ReBAR (the B580 does). For an upload that is the CPU writing into
+write-combined VRAM, which is fast. For a download it is the CPU reading the
+image back out of VRAM through the BAR, uncached: ~175 MB/s per thread. The
+Dolby Vision P5 chain (`hwupload,libplacebo=apply_dolbyvision=1,hwdownload`,
+app/dovi.dv_apply_chain, grain/dvsrc.py) ran at 6.8 fps at 4K because of it,
+and every P5 shard, final encode and grain read went through it.
+
+The patch keeps host image copy for uploads only; a download takes the copy
+that was already there, the GPU writing the frame into host memory (an
+imported host pointer, or a staging buffer).
+
+Measured 2026-12-02 on the B580, For All Mankind S01E03 (P5, 4K), 600 frames:
+
+| | before | after |
+|---|---|---|
+| `hwupload,hwdownload` | 7.3 fps | 55.7 fps |
+| the P5 chain, one process | 6.8 fps | 49.4 fps |
+| the P5 chain, four at once | 25.6 fps | 176 fps |
+| CPU per frame (chain) | 0.22 s | 0.10 s |
+
+framemd5 of the chain's output is identical (96 frames at 15:00, 300 at
+40:00). The libplacebo step itself was never the problem: upload + libplacebo
+without the download ran at 88 fps. `linear_images=1` also avoids the slow
+read (56 fps for upload + download) but slows libplacebo's own rendering, and
+the whole chain only reached 9.9 fps.

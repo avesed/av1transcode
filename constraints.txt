@@ -1,0 +1,38 @@
+# pip constraints for the engine image: production's pip freeze (ghcr.io/avesed/av1transcode:gpu, 7381d9e) on
+# 2026-12-02. requirements.txt says what is needed; this says which versions. Without it a rebuild re-resolves
+# everything: the 12-02 test build pulled fastapi 0.146 -> 0.165, watchdog 6 -> 7, loguru 0.7 -> 0.8 and 16 more.
+# Move a pin on purpose, and test the image when you do.
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.15.1
+click==8.5.0
+fastapi==0.146.0
+h11==0.16.0
+httptools==0.9.0
+idna==3.20
+loguru==0.7.3
+markdown-it-py==4.2.0
+mdurl==0.1.2
+numpy==2.5.4
+opencv-python==5.0.0.93
+opencv-python-headless==5.0.0.93
+opentelemetry-api==1.45.1
+platformdirs==4.13.4
+pydantic==2.14.1
+pydantic_core==2.50.1
+Pygments==2.21.0
+python-dotenv==1.2.4
+PyYAML==6.0.3
+rich==15.0.0
+scenedetect==0.7.2
+shellingham==1.5.4
+starlette==1.9.0
+tqdm==4.70.1
+typer==0.27.3
+typing-inspection==0.4.4
+typing_extensions==4.16.0
+uvicorn==0.54.0
+uvloop==0.23.0
+watchdog==6.0.0
+watchfiles==1.3.0
+websockets==17.2

@@ -228,11 +228,15 @@ ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
 # hevc-keep-hwaccel-on-equivalent-sps stops hevc destroying its VA context at
 # all at such a change, when the new SPS keeps profile, size and format: that
 # destroy raced the filter thread's syncs of queued frames and segfaulted iHD.
+# vulkan-download-via-gpu-copy keeps host image copy for uploads only: with
+# ReBAR it made every Vulkan download a CPU read of uncached VRAM, and the DV
+# P5 chain (hwupload, libplacebo, hwdownload) ran at 7 fps on the B580.
 COPY patches/ffmpeg-n9.0.1-libvmaf-sycl.patch /build/
 COPY patches/ffmpeg-n9.0.1-libvmaf-sycl-zerocopy.patch /build/
 COPY patches/ffmpeg-n9.0.1-keep-decoder-until-cleanup.patch /build/
 COPY patches/ffmpeg-n9.0.1-keep-graph-on-equivalent-hwframes.patch /build/
 COPY patches/ffmpeg-n9.0.1-hevc-keep-hwaccel-on-equivalent-sps.patch /build/
+COPY patches/ffmpeg-n9.0.1-vulkan-download-via-gpu-copy.patch /build/
 RUN curl -fsSL "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/${FFMPEG_REF}.tar.gz" \
       | tar xz && \
     cd "FFmpeg-${FFMPEG_REF}" && \
@@ -241,6 +245,7 @@ RUN curl -fsSL "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/${FFMPEG_REF}
     patch -p1 --fuzz=0 < /build/ffmpeg-n9.0.1-keep-decoder-until-cleanup.patch && \
     patch -p1 --fuzz=0 < /build/ffmpeg-n9.0.1-keep-graph-on-equivalent-hwframes.patch && \
     patch -p1 --fuzz=0 < /build/ffmpeg-n9.0.1-hevc-keep-hwaccel-on-equivalent-sps.patch && \
+    patch -p1 --fuzz=0 < /build/ffmpeg-n9.0.1-vulkan-download-via-gpu-copy.patch && \
     ./configure --prefix=/usr/local \
         --enable-gpl --enable-nonfree \
         --enable-libvpx --enable-libx264 --enable-libx265 \
@@ -511,8 +516,10 @@ ENV LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib/vapoursynth
 ENV PYTHONPATH=/usr/local/lib/python3.12/dist-packages
 
 # Python scheduler + UI
-COPY requirements.txt /app/requirements.txt
-RUN pip3 install --no-cache-dir --break-system-packages -r /app/requirements.txt
+# constraints.txt pins every version (production's freeze): a rebuild must not
+# re-resolve the web stack (see image-rebuild drift, 2026-12-02)
+COPY requirements.txt constraints.txt /app/
+RUN pip3 install --no-cache-dir --break-system-packages -c /app/constraints.txt -r /app/requirements.txt
 COPY app /app/app
 COPY config.yaml /app/config.yaml
 WORKDIR /app

@@ -1,0 +1,16 @@
+--- a/libavutil/hwcontext_vulkan.c	2026-12-02 21:10:32.636461323 +0000
++++ b/libavutil/hwcontext_vulkan.c	2026-12-02 21:10:32.653625600 +0000
+@@ -4709,7 +4709,12 @@
+     if (swf->width > hwfc->width || swf->height > hwfc->height)
+         return AVERROR(EINVAL);
+ 
+-    if (hwctx->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT &&
++    /* Host image copy only for uploads. A download that way is the CPU
++     * reading the image out of device memory through the BAR, which is
++     * uncached: on an Arc B580 (ReBAR on) a 4K 10-bit 4:2:0 frame came down
++     * at ~175 MB/s per thread, 7 fps, against 120 fps for the upload. The
++     * copy below has the GPU write the frame into host memory instead. */
++    if (upload && hwctx->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT &&
+         !(p->dprops.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY))
+         return vulkan_transfer_host(hwfc, hwf, swf, upload);
+ 
