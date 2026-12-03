@@ -36,7 +36,7 @@ class TranscodeManager:
                 return
             self._running = True
         n = max(1, self.settings.workers.concurrency)
-        prefetch.clear(self.settings)   # a result never outlives the run (the code, the settings) that made it
+        prefetch.tidy(self.settings)    # what a job may still take survives the restart; the rest goes
         recovered = self.store.reset_interrupted()
         if recovered:
             logger.info("Recovered {} job(s) stuck in running/analyzing -> pending", recovered)
@@ -68,6 +68,10 @@ class TranscodeManager:
 
     def worker_count(self) -> int:
         return len(self._threads)
+
+    def prefetch_status(self) -> dict:
+        """What the next job's prefetch is doing (app/prefetch.py Prefetcher.status)."""
+        return self._prefetch.status()
 
     # ---------------- submission ----------------
     def enqueue_file(self, source: str, preset: str = "",

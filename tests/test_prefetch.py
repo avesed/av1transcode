@@ -71,10 +71,57 @@ def test_the_rpu_extracted_ahead_is_copied_where_the_job_wants_it(settings, src,
     assert not list(prefetch.cache_dir(settings).glob("rpu-*"))
 
 
-def test_the_cache_is_emptied_at_start(settings, src):
-    prefetch.put_json(settings, "scdet", prefetch.key(src, "scdet"), [1])
-    prefetch.clear(settings)
-    assert not prefetch.cache_dir(settings).exists()
+def test_a_restart_keeps_what_a_job_may_still_take_and_drops_the_rest(settings, src):
+    d = prefetch.cache_dir(settings)
+    k = prefetch.key(src, "scdet")
+    prefetch.put_json(settings, "scdet", k, [1])
+    stale = d / "grain_analyse-0123.json"
+    stale.write_text("{}")
+    old = time.time() - prefetch.MAX_AGE_S - 1
+    os.utime(stale, (old, old))
+    part = prefetch.part_path(settings, "rpu", "abc", "rpu")      # a killed run's dovi_tool output
+    part.write_bytes(b"R")
+    (d / "scdet_1796").mkdir()                                    # a killed scdet ahead's scratch
+    (d / "x.json.12.tmp").write_text("{")
+    prefetch.tidy(settings)
+    assert sorted(p.name for p in d.iterdir()) == ["FORMAT", f"scdet-{k}.json"]
+    assert prefetch.take_json(settings, "scdet", k) == [1]
+
+
+def test_a_cache_from_another_format_is_emptied_at_start(settings, src, monkeypatch):
+    k = prefetch.key(src, "scdet")
+    prefetch.put_json(settings, "scdet", k, [1])
+    prefetch.tidy(settings)                                       # 013221f's cache (no mark) is format 1
+    assert prefetch.take_json(settings, "scdet", k) == [1]
+    prefetch.put_json(settings, "scdet", k, [1])
+    monkeypatch.setattr(prefetch, "FORMAT", 2)
+    prefetch.tidy(settings)
+    assert prefetch.take_json(settings, "scdet", k) is None
+    assert (prefetch.cache_dir(settings) / "FORMAT").read_text().strip() == "2"
+
+
+def test_the_mark_outlives_the_sweep(settings, src):
+    prefetch.tidy(settings)
+    mark = prefetch.cache_dir(settings) / "FORMAT"
+    old = time.time() - prefetch.MAX_AGE_S - 1
+    os.utime(mark, (old, old))
+    prefetch.sweep(settings)
+    assert mark.exists()
+
+
+def test_the_startup_sweep_spares_a_base_a_job_may_still_take(settings, src, monkeypatch):
+    from app.transcoder import sweep_stale_work
+
+    work = settings.dirs.work
+    kept, orphan = work / "E05.grain_base_1.mkv", work / "E04.grain_base_2.mkv"
+    for p in (kept, orphan):
+        p.write_bytes(b"b")
+    prefetch.put_json(settings, "grain_denoise", prefetch.key(src, "grain_denoise", {}), {"base": str(kept)})
+    settings.transcode.grain.keep_intermediate = False
+    assert sweep_stale_work(settings) == 1
+    assert kept.exists() and not orphan.exists()
+    monkeypatch.setattr(prefetch, "FORMAT", 2)                    # a record of another format offers nothing
+    assert sweep_stale_work(settings) == 1 and not kept.exists()
 
 
 def test_a_job_waits_for_its_own_prefetch_and_only_that(src, tmp_path):
@@ -176,8 +223,33 @@ def test_the_prefetch_says_which_step_it_is_at(settings, monkeypatch, src):
     _steps(settings, monkeypatch, dv=5, p5=True, decision={"on": True}, denoise_ahead=True)
     seen = []
     prefetch.prepare(settings, src, "4k", None, None, lambda: False, lambda st, p: seen.append((st, p)))
-    assert [st for st, _ in seen] == ["analyzing", "grain_analyse", "denoising", "denoising", "scenedetect"]
+    assert [st for st, _ in seen] == ["analyzing", "rpu", "grain_analyse", "denoising", "denoising", "scenedetect"]
     assert ("denoising", 0.5) in seen
+
+
+def test_each_step_says_what_it_found(settings, monkeypatch, src):
+    _steps(settings, monkeypatch, dv=5, p5=True, decision={"on": True, "level": 17.6}, denoise_ahead=True)
+    steps = []
+    prefetch.prepare(settings, src, "4k", None, None, lambda: False, None, lambda st, d: steps.append((st, d)))
+    assert steps == [("rpu", {}),
+                     ("grain_analyse", {"denoise": True, "level": 17.6, "forced": False}),
+                     ("denoising", {"frames": 100, "seconds": 9}),
+                     ("scenedetect", {"denoised": True})]
+
+
+@pytest.mark.parametrize("case, room_ok, want", [
+    (dict(decision={"on": True}, denoise_ahead=True), False, ("denoising", {"skipped": "room"})),
+    (dict(decision={"on": True}, denoise_ahead=True, denoised=False), True, ("denoising", {"skipped": "failed"})),
+    (dict(decision=None), True, ("grain_analyse", {"skipped": "failed"})),
+    (dict(decision={"on": False}, force=True), True,
+     ("grain_analyse", {"denoise": True, "level": None, "forced": True})),
+])
+def test_a_step_left_to_the_job_says_why(settings, monkeypatch, src, case, room_ok, want):
+    _steps(settings, monkeypatch, **case)
+    monkeypatch.setattr(prefetch, "room", lambda s: room_ok)
+    steps = []
+    prefetch.prepare(settings, src, "4k", None, None, lambda: False, None, lambda st, d: steps.append((st, d)))
+    assert want in steps
 
 
 def test_a_base_denoised_ahead_that_nobody_took_is_removed(settings, src):
@@ -299,7 +371,7 @@ def test_the_next_pending_job_is_got_ready_once_and_only_with_one_worker(setting
         got = []
         done = threading.Event()
 
-        def prepare(_s, source, preset, overrides, log_path, cancel, note=None):
+        def prepare(_s, source, preset, overrides, log_path, cancel, note=None, on_step=None):
             got.append((Path(source).name, preset, log_path.name))
             done.set()
             return ["scene detection"]
@@ -317,6 +389,78 @@ def test_the_next_pending_job_is_got_ready_once_and_only_with_one_worker(setting
         assert got == [("E02.mkv", "4k", f"job_{jb}.log")]
         assert not pf.kick(ja)                            # once per job
         assert store.get(jb)["status"] == db.PENDING      # looked at, not claimed
+    finally:
+        store.close()
+
+
+def test_the_queue_page_sees_the_prefetch_while_it_runs_and_until_its_job_starts(settings, tmp_path, monkeypatch):
+    from app import db
+
+    store = db.JobStore(settings)
+    try:
+        a, b = tmp_path / "E01.mkv", tmp_path / "E02.mkv"
+        for p in (a, b):
+            p.write_bytes(b"v")
+        ja = store.create(source=str(a), preset="4k")
+        time.sleep(0.01)
+        jb = store.create(source=str(b), preset="4k")
+        store.update(ja, status=db.RUNNING)
+        inside, release = threading.Event(), threading.Event()
+
+        def prepare(_s, source, preset, overrides, log_path, cancel, note=None, on_step=None):
+            on_step("rpu", {})
+            note("denoising", 0.25)
+            inside.set()
+            release.wait(5)
+            on_step("denoising", {"frames": 100, "seconds": 9})
+            return ["RPU", "denoise"]
+        monkeypatch.setattr(prefetch, "prepare", prepare)
+        pf = prefetch.Prefetcher(settings, store)
+        settings.workers.concurrency, settings.workers.prefetch_next = 1, True
+        settings.workers.prefetch_denoise = True
+        assert pf.status() == {"enabled": True, "denoise": True, "current": None}
+
+        assert pf.kick(ja)
+        assert inside.wait(5)
+        cur = pf.status()["current"]
+        assert (cur["job_id"], cur["source"], cur["state"], cur["stage"], cur["progress"]) == \
+            (jb, "E02.mkv", "running", "denoising", 25.0)
+        assert cur["steps"] == [{"stage": "rpu"}] and cur["finished_at"] is None
+
+        release.set()
+        pf.join(5)
+        cur = pf.status()["current"]
+        assert cur["state"] == "ready" and cur["finished_at"] and cur["stage"] == ""
+        assert cur["steps"] == [{"stage": "rpu"}, {"stage": "denoising", "frames": 100, "seconds": 9}]
+
+        store.update(jb, status=db.RUNNING)               # the job took it: its own stages say the rest
+        assert pf.status()["current"] is None
+    finally:
+        store.close()
+
+
+def test_a_prefetch_that_broke_says_so(settings, tmp_path, monkeypatch):
+    from app import db
+
+    store = db.JobStore(settings)
+    try:
+        a, b = tmp_path / "E01.mkv", tmp_path / "E02.mkv"
+        for p in (a, b):
+            p.write_bytes(b"v")
+        ja = store.create(source=str(a), preset="4k")
+        time.sleep(0.01)
+        store.create(source=str(b), preset="4k")
+        store.update(ja, status=db.RUNNING)
+
+        def prepare(*_a, **_k):
+            raise RuntimeError("grain service gone")
+        monkeypatch.setattr(prefetch, "prepare", prepare)
+        pf = prefetch.Prefetcher(settings, store)
+        settings.workers.concurrency, settings.workers.prefetch_next = 1, True
+        assert pf.kick(ja)
+        pf.join(5)
+        cur = pf.status()["current"]
+        assert cur["state"] == "failed" and cur["error"] == "grain service gone"
     finally:
         store.close()
 

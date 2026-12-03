@@ -152,7 +152,7 @@ var STATUS = {
   skipped:   { cn: "已跳过", state: "skipped" }
 };
 
-// All eleven stage values the backend writes (app/queue.py + transcoder.py),
+// All twelve stage values the backend writes (app/queue.py + transcoder.py + prefetch.py),
 // plus "". The old stageLabel() mapped six and let done/failed/retry/skipped/
 // cancelled fall through as raw English into a Chinese table.
 //   cn    = the full word, for the 阶段 column and the glossary
@@ -160,6 +160,8 @@ var STATUS = {
 var STAGE = {
   "":          { cn: "",             short: "" },
   analyzing:   { cn: "分析中",       short: "分析" },
+  // only while a job waits for its own prefetch (app/prefetch.py) to finish the RPU
+  rpu:         { cn: "提取 RPU",     short: "RPU" },
   grain_analyse: { cn: "颗粒分析",     short: "颗粒" },
   denoising:   { cn: "降噪中",       short: "降噪" },
   scenedetect: { cn: "场景检测",     short: "分镜" },

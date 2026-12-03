@@ -79,6 +79,7 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
             "jobs": counts,
             "queue_len": counts.get("pending", 0),
             "workers_running": manager.running,
+            "prefetch": manager.prefetch_status(),
             "dirs": {k: str(v) for k, v in settings.dirs.model_dump().items()},
             "system": {
                 "input": str(settings.dirs.input),

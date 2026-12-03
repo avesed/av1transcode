@@ -693,6 +693,13 @@ def test_reads_of_app_state_stay_open(settings, store):
         assert client.get(url).status_code == 200, url
 
 
+def test_status_carries_the_prefetch(settings, store):
+    """The queue page shows the next job's prefetch from /api/status alone - no request of its own per poll."""
+    settings.workers.concurrency, settings.workers.prefetch_next, settings.workers.prefetch_denoise = 1, True, False
+    pf = _client(settings, store).get("/api/status").json()["prefetch"]
+    assert pf == {"enabled": True, "denoise": False, "current": None}
+
+
 def test_browse_refuses_a_relative_path(settings, store):
     client = _client(settings, store)
     r = client.get("/api/browse", params={"path": "relative/dir"})

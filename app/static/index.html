@@ -35,6 +35,10 @@
     .now__facts b{ font-weight: 400; color: var(--type); }
     .now__facts .mono{ overflow-wrap: anywhere; }
     .now .row__err{ margin-top: var(--s2); }
+    /* the next job's prefetch (queue.js pfLong): under the facts, one quiet line */
+    .now__next{ margin: var(--s2) 0 0; font-size: var(--t-meta); color: var(--dim); line-height: var(--lh-data); overflow-wrap: anywhere; }
+    .now__nextk{ color: var(--type); }
+    .now__wait{ margin-top: var(--s2); color: var(--type); }
     .now__detail{ margin-top: var(--s4); padding: var(--s4); background: var(--sheet-2); }
     .now__none{ margin: 0; color: var(--dim); }
 
@@ -60,6 +64,7 @@
     @media (pointer: coarse){ #jobsTable .row__toggle{ min-height: var(--touch); } }
     .prog{ margin: 0; line-height: var(--lh-data); font-size: var(--t-meta); color: var(--dim); }
     .prog b{ font-weight: 500; color: var(--type); }
+    .prog--pf{ color: var(--type); }
     .row__prog .ladder{ margin-top: var(--s2); }
     .preset{ font-size: var(--t-meta); line-height: var(--lh-data); overflow-wrap: anywhere; }
     .preset .mono{ display: block; margin-top: var(--s1); color: var(--dim); }

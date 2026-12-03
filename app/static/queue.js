@@ -202,6 +202,61 @@
     return red ? h`<p class="row__err">${first}</p>` : h`<p class="row__sub">${first}</p>`;
   }
 
+  // ------------------------------------------------------------ prefetch
+
+  // The next job's prefetch (app/prefetch.py, /api/status "prefetch"): while
+  // the running job encodes, the backend does the next pending job's RPU,
+  // grain analysis, denoise and scene detection. The log only says so when a
+  // step ends, so without this the 80-minute denoise ahead was invisible -
+  // and the running job's 合成 sat at 0% behind it with no word why.
+  const PF_STAGE = {
+    analyzing: "读源信息", rpu: "提取 RPU", grain_analyse: "噪点分析", denoising: "降噪", scenedetect: "分镜",
+  };
+
+  // The last prefetch, while it runs or until its job starts; null otherwise.
+  const pfCur = () => (S.status && S.status.prefetch && S.status.prefetch.current) || null;
+  const pfFor = (j) => { const c = pfCur(); return c && c.job_id === j.id ? c : null; };
+
+  function pfStep(x) {
+    const why = x.skipped === "room" ? "工作盘不足 50 GB，没提前做" : x.skipped ? "没做成，开始时自己做" : "";
+    switch (x.stage) {
+      case "rpu": return why ? `RPU ${why}` : "RPU";
+      case "grain_analyse":
+        if (why) return `噪点分析${why}`;
+        if (!x.denoise) return `噪点分析（不降噪${x.level != null ? `，level ${x.level}` : ""}）`;
+        return `噪点分析（${x.forced ? "预设强制降噪" : "要降噪"}${x.level != null ? `，level ${x.level}` : ""}）`;
+      case "denoising":
+        if (why) return `降噪${why}`;
+        return x.frames ? `降噪（${fmtNum(x.frames)} 帧，${fmtDuration(x.seconds)}）` : "降噪";
+      case "scenedetect": return why ? `分镜${why}` : x.denoised ? "分镜（在降噪结果上）" : "分镜";
+      default: return x.stage;
+    }
+  }
+
+  // Short, for a pending row's 进度 cell and the phone card.
+  function pfShort(c) {
+    if (c.state === "running") {
+      const name = PF_STAGE[c.stage] || "准备";
+      return c.stage === "denoising" ? `提前降噪 ${Math.floor(c.progress || 0)}%` : `提前${name}`;
+    }
+    if (c.state === "ready") return c.steps.some((x) => !x.skipped) ? "已提前准备" : "";
+    return c.state === "failed" ? "提前准备出错" : "提前准备中途停了";
+  }
+
+  // Full, for the running job's transport block and an open pending row.
+  function pfLong(c) {
+    const done = c.steps.map(pfStep).join(" · ");
+    if (c.state === "running") {
+      const name = PF_STAGE[c.stage] || "准备中";
+      const at = c.stage === "denoising" ? `${name} ${(+c.progress || 0).toFixed(1)}%` : `${name}中`;
+      const ran = c.started_at ? `，已跑 ${fmtDuration(nowSec() - c.started_at)}` : "";
+      return `${at}${ran}${done ? `；已完成 ${done}` : ""}`;
+    }
+    if (c.state === "ready") return done ? `已准备好：${done}` : "没有可以提前做的步骤";
+    if (c.state === "failed") return `出错（${c.error || "未知"}），开始时自己做${done ? `；已完成 ${done}` : ""}`;
+    return `中途停了${done ? `；已完成 ${done}` : ""}`;
+  }
+
   // ------------------------------------------------------------- markup
 
   function markHtml(j) {
@@ -264,6 +319,7 @@
       j.rpu_path ? kv("RPU", pathDd(j.rpu_path, "", k + ":rpu")) : "",
       kv("预设", params(j).preset || DASH),
       kv("参数", ov ? h`<span class="mono">${ov}</span>` : DASH),
+      pfFor(j) ? kv("提前准备", pfLong(pfFor(j))) : "",
       kv("原始键", h`<span class="mono">status=${j.status} stage=${j.stage || '""'}</span>`),
     ];
     const right = [
@@ -290,7 +346,8 @@
       return h`<p class="prog">${stageWord(j)} <b>${Math.floor(pct(j))}%</b></p>${ladderHtml(j, true)}`;
     }
     if (j.status === "pending") {
-      return h`<p class="prog">${pos ? `队列第 ${pos} 位` : DASH}</p>${j.stage === "retry" ? h`<p class="prog">${stageLabel("retry")}（第 ${j.retries} 次）</p>` : ""}`;
+      const pf = pfFor(j) ? pfShort(pfFor(j)) : "";
+      return h`<p class="prog">${pos ? `队列第 ${pos} 位` : DASH}</p>${j.stage === "retry" ? h`<p class="prog">${stageLabel("retry")}（第 ${j.retries} 次）</p>` : ""}${pf ? h`<p class="prog prog--pf">${pf}</p>` : ""}`;
     }
     return h`<p class="prog">${j.finished_at ? `结束 ${fmtClock(j.finished_at, true)}` : DASH}</p>`;
   }
@@ -326,6 +383,7 @@
     // the same word the status mark two lines up already says.
     if (ACTIVE.has(j.status)) bits.push(ladderState(j).preamble ? "准备中" : (stageShort(j.stage) || statusLabel(j.status)));
     else if (j.stage === "retry") bits.push(stageLabel("retry"));
+    if (j.status === "pending" && pfFor(j) && pfShort(pfFor(j))) bits.push(pfShort(pfFor(j)));
     if (params(j).preset) bits.push(params(j).preset);
     bits.push(sizeText(j));
     const run = runSeconds(j);
@@ -348,6 +406,11 @@
     const ce = S.cancelErr.get(j.id);
     const k = "n:" + j.id;
     const can = j.stage !== "cancelling";
+    const pf = pfCur();
+    const next = pf && pf.job_id !== j.id ? pf : null;
+    // grain/server.py runs one job at a time: this job's grain synthesis is
+    // queued behind the next one's denoise and its bar sits at 0 until then.
+    const queued = j.stage === "grain" && next && next.state === "running" && next.stage === "denoising";
     const facts = [
       params(j).preset ? h`<span>${params(j).preset}</span>` : "",
       ov ? h`<span class="mono">${ov}</span>` : "",
@@ -362,6 +425,8 @@ ${ladderHtml(j, false)}
 ${m.display ? h`<p class="now__line mono">${m.display}</p>` : ""}
 ${j.source ? h`<p class="now__line mono">${j.source}</p>` : ""}
 <p class="now__facts">${facts}</p>
+${queued ? h`<p class="now__line now__wait">颗粒合成排在下一集的提前降噪后面（grain 服务一次只跑一个任务），降噪完就开始。</p>` : ""}
+${next ? h`<p class="now__next"><span class="now__nextk">下一集</span> <span class="mono">${next.source}</span>：${pfLong(next)}</p>` : ""}
 ${ce ? h`<p class="row__err">${ce}</p>` : ""}
 <div class="btnrow"><button type="button" class="btn" data-log="${j.id}" data-k="${k}:log">日志</button>${can ? h`<button type="button" class="btn" data-cancel="${j.id}" data-k="${k}:cancel">取消</button>` : ""}<button type="button" class="btn" data-nowdetail="${j.id}" aria-expanded="${String(!!open)}" aria-controls="nd-${j.id}" data-k="${k}:det">${open ? "收起" : "详情"}</button></div>
 <div class="now__detail" id="nd-${j.id}"${open ? "" : raw(" hidden")}>${open ? detailHtml(j, "n", false) : ""}</div>

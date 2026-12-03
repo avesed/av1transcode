@@ -8,9 +8,10 @@ the Prefetcher runs those steps for the next pending job and leaves what they pr
 takes it from there when it starts (take_json / take_file), and does any step itself whose result is not there.
 
 A result is keyed by the source (real path, size, mtime) and by everything else the step's output depends on: the DV
-profile for the RPU, the request for the grain analysis, the whole list of scdet command lines for scene detection. A
-key that does not match is a miss, never a wrong answer. The directory is emptied when the app starts, so a result
-never outlives the code and settings that made it, and one left unused expires after MAX_AGE_S.
+profile for the RPU, the request for the grain analysis, the model for the denoise, the whole list of scdet command
+lines for scene detection. A key that does not match is a miss, never a wrong answer. A result outlives a restart
+(tidy(): a deploy at a job boundary used to throw away the next job's finished denoise, ~1.5 h of the card), unless
+the cache was written in another FORMAT; one left unused expires after MAX_AGE_S.
 
 Scene detection is done on what the engine will read: the source, or - when grain_auto denoises it and the denoise is
 done ahead too (workers.prefetch_denoise, off by default) - the denoised base. Without the denoise ahead, a source that
@@ -23,6 +24,9 @@ not the queue, because the next job then starts with its denoise done. It needs 
 
 Only with one worker (workers.concurrency 1): with more, the next pending job starts as soon as a worker is free and
 there is nothing to get ahead of. workers.prefetch_next turns it off.
+
+Prefetcher.status() is what the queue page shows (GET /api/status "prefetch"): the step at hand and its progress, the
+steps done, and - once it ends - how, for as long as its job is still waiting to start.
 """
 from __future__ import annotations
 
@@ -45,6 +49,10 @@ _POLL_S = 2.0
 # free space the work volume must have before a denoise ahead starts: its intermediate and base (~9 GB each at 4K
 # for a while), beside the running job's own base, shot encodes and probes
 MIN_FREE_GB = 50.0
+# Bump when what a step leaves here changes meaning - its format, or what the job does with it - while its key stays
+# the same: the first start with the new number empties the cache (tidy). 1: 013221f, whose cache has no mark.
+FORMAT = 1
+_MARK = "FORMAT"
 
 
 class _Busy:
@@ -159,6 +167,57 @@ def clear(settings) -> None:
     shutil.rmtree(cache_dir(settings), ignore_errors=True)
 
 
+def _format_ok(settings) -> bool:
+    try:
+        was = int((cache_dir(settings) / _MARK).read_text().strip())
+    except FileNotFoundError:
+        was = 1                                   # 013221f wrote no mark
+    except (OSError, ValueError):
+        return False
+    return was == FORMAT
+
+
+def tidy(settings) -> None:
+    """At startup, before any worker: keep the results a job may still take and drop the rest - what a killed run
+    was still writing (*.part, *.tmp, scdet scratch directories), results past MAX_AGE_S (with their bases), and
+    everything when the cache is from another FORMAT."""
+    d = cache_dir(settings)
+    if d.is_dir() and not _format_ok(settings):
+        logger.info("prefetch: the cache in {} is from another format; emptied", d)
+        clear(settings)
+    if d.is_dir():
+        for p in d.iterdir():
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            elif p.name.endswith((".part", ".tmp")):
+                p.unlink(missing_ok=True)
+        sweep(settings)
+        kept = sorted(p.name for p in d.iterdir() if p.name != _MARK)
+        if kept:
+            logger.info("prefetch: kept {} result(s) from before the restart: {}", len(kept), ", ".join(kept))
+    d.mkdir(parents=True, exist_ok=True)
+    (d / _MARK).write_text(f"{FORMAT}\n")
+
+
+def kept_bases(settings) -> set:
+    """The denoised bases a fresh record still offers to a job: the startup sweep of the work directory
+    (transcoder.sweep_stale_work) leaves them alone."""
+    d = cache_dir(settings)
+    out: set = set()
+    if not d.is_dir() or not _format_ok(settings):
+        return out
+    for p in d.glob("grain_denoise-*.json"):
+        if not _fresh(p):
+            continue
+        try:
+            base = Path(json.loads(p.read_text()).get("base") or "")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if base.name and base.parent == Path(settings.dirs.work):
+            out.add(base)
+    return out
+
+
 def wait(source, cancel_flag: Optional[Callable[[], bool]] = None, timeout: float = WAIT_S,
          on_stage: Optional[Callable[[str], None]] = None,
          on_progress: Optional[Callable[[float], None]] = None) -> bool:
@@ -197,7 +256,7 @@ def sweep(settings) -> None:
     if not d.is_dir():
         return
     for p in d.iterdir():
-        if p.is_dir() or _fresh(p):
+        if p.is_dir() or p.name == _MARK or _fresh(p):
             continue
         if p.name.startswith("grain_denoise-") and p.suffix == ".json":
             try:
@@ -211,14 +270,22 @@ def sweep(settings) -> None:
 
 
 def prepare(settings, source: Path, preset: str, overrides: Optional[dict], log_path: Optional[Path],
-            cancel: Callable[[], bool], note: Optional[Callable[[str, float], None]] = None) -> List[str]:
-    """Run, for one job, the steps that can go ahead; their results go into the cache. -> what was done.
-    note(stage, progress 0..1) follows the step at hand."""
+            cancel: Callable[[], bool], note: Optional[Callable[[str, float], None]] = None,
+            on_step: Optional[Callable[[str, dict], None]] = None) -> List[str]:
+    """Run, for one job, the steps that can go ahead; their results go into the cache. -> what was done, for the log.
+    note(stage, progress 0..1) follows the step at hand; on_step(stage, detail) gets each step that ended with
+    something to say: done (with what it found), or left to the job ({"skipped": why})."""
     from app import analyzer, decisions, dovi    # local imports: the queue imports this module
 
     def at(stage: str, progress: float = 0.0) -> None:
         if note is not None:
             note(stage, progress)
+
+    def ended(stage: str, text: Optional[str], **detail: Any) -> None:
+        if text:
+            done.append(text)
+        if on_step is not None:
+            on_step(stage, detail)
 
     done: List[str] = []
     at("analyzing")
@@ -236,12 +303,14 @@ def prepare(settings, source: Path, preset: str, overrides: Optional[dict], log_
         if plan.rpu_path is not None or p5_meta:
             k = rpu_key(source, info.dovi.profile)
             if k is not None:
+                at("rpu")
                 part = part_path(settings, "rpu", k, "rpu")
                 if dovi.extract_rpu(settings, source, part, info.dovi.profile):
                     put_file(settings, "rpu", k, part, "rpu")
-                    done.append("RPU")
+                    ended("rpu", "RPU")
                 else:
                     part.unlink(missing_ok=True)
+                    ended("rpu", None, skipped="failed")
     if cancel():
         return done
 
@@ -254,21 +323,29 @@ def prepare(settings, source: Path, preset: str, overrides: Optional[dict], log_
         dec = grain.analyse_ahead(settings, bool(plan.p5), source, log_path, cancel)
         if dec is None:
             engine_input = None                  # not known: the engine's input is not known either
+            if not cancel():
+                ended("grain_analyse", None, skipped="failed")
         else:
-            done.append(f"grain analysis ({'on' if dec.get('on') else 'off'})")
-            if dec.get("on") or video.grain_force:
+            on = bool(dec.get("on") or video.grain_force)
+            ended("grain_analyse", f"grain analysis ({'on' if dec.get('on') else 'off'})", denoise=on,
+                  level=dec.get("level"), forced=bool(video.grain_force and not dec.get("on")))
+            if on:
                 engine_input = None              # the denoised base, which does not exist yet
                 want = bool(getattr(settings.workers, "prefetch_denoise", False)) and not cancel()
                 if want and not room(settings):
                     logger.info("prefetch: {} not denoised ahead: under {:.0f} GB free on the work volume",
                                 source.name, MIN_FREE_GB)
+                    ended("denoising", None, skipped="room")
                 elif want:
                     at("denoising")
                     rec = grain.denoise_ahead(settings, bool(plan.p5), source, log_path, cancel,
                                               lambda p: at("denoising", p))
                     if rec is not None:
-                        done.append(f"denoise ({rec.get('frames')} frames, {rec.get('seconds')} s)")
+                        ended("denoising", f"denoise ({rec.get('frames')} frames, {rec.get('seconds')} s)",
+                              frames=rec.get("frames"), seconds=rec.get("seconds"))
                         engine_input = Path(rec["base"])
+                    elif not cancel():
+                        ended("denoising", None, skipped="failed")
     if cancel():
         return done
 
@@ -279,7 +356,10 @@ def prepare(settings, source: Path, preset: str, overrides: Optional[dict], log_
 
         at("scenedetect")
         if optimizer.scdet_ahead(settings, info, plan, engine_input, cancel):
-            done.append("scene detection" + (" (denoised)" if engine_input != source else ""))
+            ended("scenedetect", "scene detection" + (" (denoised)" if engine_input != source else ""),
+                  denoised=engine_input != source)
+        elif not cancel():
+            ended("scenedetect", None, skipped="failed")
     return done
 
 
@@ -292,6 +372,8 @@ class Prefetcher:
         self._tried: set = set()                       # job ids already prefetched (or attempted)
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._state: Optional[dict] = None             # the last prefetch, for status(); under _state_lock
+        self._state_lock = threading.Lock()
 
     def enabled(self) -> bool:
         w = self.settings.workers
@@ -313,6 +395,23 @@ class Prefetcher:
             self._thread.start()
             return True
 
+    def status(self) -> dict:
+        """For the queue page: whether it is on, and the last prefetch - while it runs, and after it ended for as
+        long as its job is still pending (once the job starts, its own stages say the rest)."""
+        w = self.settings.workers
+        with self._state_lock:
+            st = None if self._state is None else {**self._state, "steps": [dict(x) for x in self._state["steps"]]}
+        if st is not None and st["state"] != "running":
+            row = self.store.get(st["job_id"])
+            if not row or row.get("status") != "pending":
+                st = None
+        return {"enabled": self.enabled(), "denoise": bool(getattr(w, "prefetch_denoise", False)), "current": st}
+
+    def _set(self, **kw: Any) -> None:
+        with self._state_lock:
+            if self._state is not None:
+                self._state.update(kw)
+
     def _run(self, job: dict) -> None:
         from app import db
 
@@ -321,10 +420,20 @@ class Prefetcher:
         b = _Busy()
         with _busy_lock:
             _busy[rp] = b
+        with self._state_lock:
+            self._state = {"job_id": job["id"], "source": source.name, "state": "running", "stage": "",
+                           "progress": 0.0, "steps": [], "started_at": time.time(), "finished_at": None,
+                           "error": None}
         polled = [0.0, False]
 
         def note(stage: str, progress: float) -> None:
             b.stage, b.progress = stage, progress
+            self._set(stage=stage, progress=round(progress * 100, 1))
+
+        def on_step(stage: str, detail: dict) -> None:
+            with self._state_lock:
+                if self._state is not None:
+                    self._state["steps"].append({"stage": stage, **detail})
 
         def cancel() -> bool:
             if self._stop.is_set():
@@ -344,12 +453,15 @@ class Prefetcher:
             sweep(self.settings)
             logger.info("prefetch: getting {} ready while the running job encodes", source.name)
             done = prepare(self.settings, source, job.get("preset") or "", params.get("overrides"), log_path, cancel,
-                           note)
+                           note, on_step)
+            stopped = cancel()
             logger.info("prefetch: {} {} in {:.0f} s: {}", source.name,
-                        "stopped" if cancel() else "ready", time.monotonic() - t0,
+                        "stopped" if stopped else "ready", time.monotonic() - t0,
                         ", ".join(done) or "nothing to do ahead")
+            self._set(state="stopped" if stopped else "ready", stage="", progress=0.0, finished_at=time.time())
         except Exception as e:  # noqa: BLE001 - a prefetch never fails a job; the job does the steps itself
             logger.warning("prefetch: {}: {}; the job will do these steps itself", source.name, e)
+            self._set(state="failed", error=str(e) or type(e).__name__, finished_at=time.time())
         finally:
             with _busy_lock:
                 _busy.pop(rp, None)
