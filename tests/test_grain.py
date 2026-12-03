@@ -266,19 +266,27 @@ def test_a_stopped_job_takes_its_kept_analysis_and_base(settings, service, holey
     assert not out.exists()
 
 
-def test_a_base_denoised_ahead_moves_into_the_jobs_kept_progress(settings, service, holey_source):
+def test_a_base_denoised_ahead_stays_put_and_belongs_to_the_jobs_kept_progress(settings, service, holey_source):
+    """Not moved into the job's directory: the scene detection done ahead on it is keyed by its path (moving it
+    made E06 run scdet again, 12-03). The job's kept progress owns it: the startup sweep spares it, a drop removes
+    it."""
     from app import resume
+    from app.transcoder import sweep_stale_work
     s = service(on=True)
     rec = grain.denoise_ahead(settings, False, holey_source, None)
     r = resume.Resume.open(settings, "j1", holey_source, None)
     tmp = []
     out, ctx = grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, tmp,
                              resume=r)
-    assert out == r.dir / Path(rec["base"]).name and out.is_file() and not Path(rec["base"]).exists()
-    assert out not in tmp and r.get("grain_denoise")["base"] == str(out)
+    assert out == Path(rec["base"]) and out.is_file() and out not in tmp
+    assert r.get("grain_denoise")["base"] == str(out) and resume.kept_bases(settings) == {out}
+    sweep_stale_work(settings)
+    assert out.is_file()
     grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, [],
                   resume=resume.Resume.open(settings, "j1", holey_source, None))
     assert [k["kind"] for k in s.calls] == ["denoise", "analyse"]
+    r.drop()
+    assert not out.exists()
 
 
 def test_an_unreachable_service_degrades_to_the_plain_encode(settings, holey_source):

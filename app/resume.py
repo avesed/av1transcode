@@ -11,7 +11,11 @@ Each optimizer job that runs has a directory <work>/resume/<job id>/:
   probes.jsonl   one line per probed shot, written as each finishes: its window and {crf: score}
   encoded.jsonl  one line per encoded shot: its window, CRF, file and size
   engine/        the engine's working directory (the shot encodes, enc_NNNNN.ivf, live in engine/probes/)
-  *.grain_base_* the denoised base, built (or moved) here so the startup sweep of the work root leaves it alone
+  *.grain_base_* the denoised base the job built itself, built here so the startup sweep of the work root leaves it
+                 alone. A base denoised ahead (app/prefetch.py) stays in the work root where the prefetch built it -
+                 the scene detection done ahead on it is keyed by its path (moving it cost E06 a 7 min scdet rerun,
+                 12-03) - and is only recorded in state.json: kept_bases() spares it at startup, and it goes with
+                 the directory
 
 What is lost on a stop is only what was in flight: the shots being probed or encoded at that moment, a denoise not
 yet finished (the grain service writes it as one file and cannot resume it), and the steps after the shot encodes
@@ -104,7 +108,7 @@ class Resume:
         if state is not None and (not isinstance(state, dict) or state.get("fingerprint") != fp):
             logger.info("resume: the progress kept for job {} was made for another source file or other settings; "
                         "starting over", jid)
-            shutil.rmtree(r.dir, ignore_errors=True)
+            _remove(settings, r.dir)
             state = None
         try:
             r.dir.mkdir(parents=True, exist_ok=True)
@@ -223,12 +227,50 @@ class Resume:
         return out
 
     def drop(self) -> None:
-        shutil.rmtree(self.dir, ignore_errors=True)
+        _remove(self.settings, self.dir)
 
     @staticmethod
     def drop_dir(settings, jid: str) -> None:
         """The job's kept progress goes (done, cancelled, failed for good)."""
-        shutil.rmtree(dir_of(settings, jid), ignore_errors=True)
+        _remove(settings, dir_of(settings, jid))
+
+
+def _external_base(settings, d: Path) -> Optional[Path]:
+    """The base denoised ahead that the job in d took: in the work root, recorded in its state.json."""
+    try:
+        state = json.loads((d / "state.json").read_text())
+        base = Path((state.get("grain_denoise") or {}).get("base") or "")
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    if base.name and base.parent == Path(settings.dirs.work) and ".grain_base_" in base.name:
+        return base
+    return None
+
+
+def _remove(settings, d: Path) -> None:
+    """A job's kept progress goes, with the base denoised ahead it took (which lives outside the directory)."""
+    base = _external_base(settings, d)
+    if base is not None:
+        try:
+            base.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning("resume: could not remove {}: {}", base, e)
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def kept_bases(settings) -> set:
+    """The bases denoised ahead that a job's kept progress holds: the startup sweep of the work directory
+    (transcoder.sweep_stale_work) leaves them alone; sweep() below removes those of jobs no longer waiting."""
+    d = root(settings)
+    out: set = set()
+    if d.is_dir():
+        for p in d.iterdir():
+            base = _external_base(settings, p) if p.is_dir() else None
+            if base is not None:
+                out.add(base)
+    return out
 
 
 def summary(settings, jid: str) -> Optional[Dict[str, Any]]:
@@ -265,7 +307,7 @@ def sweep(settings, keep: Iterable[str]) -> int:
     n = 0
     for p in d.iterdir():
         if p.is_dir() and p.name not in keep:
-            shutil.rmtree(p, ignore_errors=True)
+            _remove(settings, p)
             n += 1
     if n:
         logger.info("resume: dropped the kept progress of {} job(s) that are no longer waiting", n)

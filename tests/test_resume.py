@@ -134,6 +134,47 @@ def test_the_startup_sweep_keeps_only_the_waiting_jobs(settings, src, plan):
     assert sorted(p.name for p in (settings.dirs.work / "resume").iterdir()) == ["waiting"]
 
 
+def _held_base(settings, src, plan, jid):
+    r = resume.Resume.open(settings, jid, src, plan)
+    base = settings.dirs.work / f"{jid}.grain_base_123.mkv"
+    base.write_bytes(b"base")
+    r.put("grain_denoise", {"base": str(base), "frames": 1})
+    return r, base
+
+
+def test_a_base_taken_from_the_prefetch_is_held_by_the_kept_progress_and_goes_with_it(settings, src, plan):
+    from app.transcoder import sweep_stale_work
+    r, base = _held_base(settings, src, plan, "waiting")
+    _, gone = _held_base(settings, src, plan, "finished")
+    stray = settings.dirs.work / "x.grain_base_9.mkv"
+    stray.write_bytes(b"x")
+    assert resume.kept_bases(settings) == {base, gone}
+    sweep_stale_work(settings)                         # the startup sweep of the work root spares what jobs hold
+    assert base.exists() and gone.exists() and not stray.exists()
+    resume.sweep(settings, keep=["waiting"])           # then the jobs no longer waiting let go of theirs
+    assert base.exists() and not gone.exists()
+    assert resume.summary(settings, "waiting")["denoised"]
+    resume.Resume.drop_dir(settings, "waiting")
+    assert not base.exists() and not r.dir.exists()
+
+
+def test_a_held_base_goes_when_the_progress_is_made_for_another_source(settings, src, plan):
+    r, base = _held_base(settings, src, plan, "j1")
+    src.write_bytes(b"other content")
+    assert not resume.Resume.open(settings, "j1", src, plan).resumed
+    assert not base.exists()
+
+
+def test_only_a_base_in_the_work_root_counts_as_held(settings, src, plan, tmp_path):
+    r = resume.Resume.open(settings, "j1", src, plan)
+    elsewhere = tmp_path / "elsewhere.grain_base_1.mkv"
+    elsewhere.write_bytes(b"b")
+    r.put("grain_denoise", {"base": str(elsewhere)})
+    assert resume.kept_bases(settings) == set()
+    r.drop()
+    assert elsewhere.exists()
+
+
 # ---- the engine --------------------------------------------------------------------------------------------------
 
 def test_scene_detection_is_kept(settings, info, plan, src, tmp_path, monkeypatch):

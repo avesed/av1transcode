@@ -663,13 +663,17 @@ def sweep_stale_work(settings: Settings) -> int:
         return 0
     removed = 0
     patterns = _WORK_ARTEFACTS + (() if settings.transcode.grain.keep_intermediate else _GRAIN_ARTEFACTS)
-    from app import prefetch
+    from app import prefetch, resume
 
     spared = prefetch.kept_bases(settings)      # denoised ahead for a job still to come: it survives the restart
+    held = resume.kept_bases(settings)          # denoised ahead, taken by a job that was stopped: its progress holds it
     for pattern in patterns:
         for path in sorted(work.glob(pattern)):
             if path in spared:
                 logger.info("Kept {}: denoised ahead for a job still to come", path.name)
+                continue
+            if path in held:
+                logger.info("Kept {}: part of a stopped job's kept progress", path.name)
                 continue
             try:
                 if path.is_dir():

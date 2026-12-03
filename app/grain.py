@@ -21,7 +21,6 @@ a failure after it fails the job, since an output denoised and left without its 
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import time
@@ -480,9 +479,8 @@ def prepare(settings: Settings, info: MediaInfo, video: VideoParams, p5: bool, e
     base = Path(ahead["base"]) if isinstance(ahead, dict) and ahead.get("base") else None
     if base is not None and base.is_file() and base.stat().st_size > 0:
         if keep_in is not None:
-            moved = keep_in / base.name
-            os.replace(base, moved)              # same volume: a rename
-            base = moved
+            # left where the prefetch built it - the scene detection done ahead on it is keyed by this path - and
+            # owned by the job's kept progress from now on (resume.kept_bases spares it, Resume.drop removes it)
             resume.put("grain_denoise", {**ahead, "base": str(base)})
         elif not cfg.keep_intermediate:
             tmp_files.append(base)
