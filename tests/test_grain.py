@@ -243,6 +243,44 @@ def test_a_base_denoised_ahead_with_another_model_is_not_used(settings, service,
     assert s.calls[2]["model"] == "v3g"
 
 
+def test_a_stopped_job_takes_its_kept_analysis_and_base(settings, service, holey_source):
+    """app/resume.py: a job paused, restarted or retried after its denoise goes on with the base it built (kept in
+    its own directory, out of the job's cleanup) and the analysis it got, asking the service for neither again."""
+    from app import resume
+    s = service(on=True)
+    r = resume.Resume.open(settings, "j1", holey_source, None)
+    tmp = []
+    out, ctx = grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, tmp,
+                             resume=r)
+    assert ctx is not None and out.parent == r.dir and out not in tmp
+    assert [k["kind"] for k in s.calls] == ["analyse", "denoise"]
+    again = resume.Resume.open(settings, "j1", holey_source, None)
+    assert again.resumed
+    tmp = []
+    out2, ctx2 = grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work,
+                               tmp, resume=again)
+    assert out2 == out and ctx2 is not None and tmp == []
+    assert [k["kind"] for k in s.calls] == ["analyse", "denoise"]
+    assert resume.summary(settings, "j1")["denoised"]
+    again.drop()
+    assert not out.exists()
+
+
+def test_a_base_denoised_ahead_moves_into_the_jobs_kept_progress(settings, service, holey_source):
+    from app import resume
+    s = service(on=True)
+    rec = grain.denoise_ahead(settings, False, holey_source, None)
+    r = resume.Resume.open(settings, "j1", holey_source, None)
+    tmp = []
+    out, ctx = grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, tmp,
+                             resume=r)
+    assert out == r.dir / Path(rec["base"]).name and out.is_file() and not Path(rec["base"]).exists()
+    assert out not in tmp and r.get("grain_denoise")["base"] == str(out)
+    grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, [],
+                  resume=resume.Resume.open(settings, "j1", holey_source, None))
+    assert [k["kind"] for k in s.calls] == ["denoise", "analyse"]
+
+
 def test_an_unreachable_service_degrades_to_the_plain_encode(settings, holey_source):
     settings.transcode.grain.url = "http://127.0.0.1:9"
     out, ctx = grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, [])

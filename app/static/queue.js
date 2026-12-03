@@ -132,7 +132,7 @@
   // three-hour encode because the minutes never carried into hours.
   function etaText(j) {
     const total = j.progress_total || 0, done = j.progress_done || 0, fps = j.progress_fps || 0;
-    if (!total || !fps || j.stage === "scenedetect" || j.stage === "probing" || j.stage === "verifying") return "";
+    if (!total || !fps || ["scenedetect", "probing", "verifying", "pausing"].includes(j.stage)) return "";
     return `剩余 ${fmtDuration(Math.max(0, total - done) / fps)}`;
   }
 
@@ -247,6 +247,24 @@
     return c.state === "failed" ? "提前准备出错" : "提前准备中途停了";
   }
 
+  // What a waiting job did before a pause, a restart or a failed attempt
+  // stopped it, and goes on from (app/resume.py; /api/jobs .resume).
+  function keptBits(j) {
+    const r = j.resume;
+    if (!r) return [];
+    const n = r.shots ? `/${r.shots}` : "";
+    const bits = [];
+    if (r.denoised) bits.push("降噪");
+    else if (r.analysed) bits.push("噪点分析");
+    if (r.shots && !r.probed && !r.encoded) bits.push(`分镜 ${r.shots} 段`);
+    if (r.probed) bits.push(`探测 ${r.probed}${n}`);
+    if (r.encoded) bits.push(`编码 ${r.encoded}${n}`);
+    return bits;
+  }
+  const keptText = (j) => { const b = keptBits(j); return b.length ? `保留进度：${b.join(" · ")}` : ""; };
+  // the furthest step only, for the phone card
+  const keptShort = (j) => { const b = keptBits(j); return b.length ? `保留 ${b[b.length - 1]}` : ""; };
+
   // Full, for the running job's transport block and an open pending row.
   function pfLong(c) {
     const done = c.steps.map(pfStep).join(" · ");
@@ -324,6 +342,7 @@
       kv("预设", params(j).preset || DASH),
       kv("参数", ov ? h`<span class="mono">${ov}</span>` : DASH),
       pfFor(j) ? kv("提前准备", pfLong(pfFor(j))) : "",
+      keptText(j) ? kv("保留的进度", `${keptBits(j).join(" · ")}${j.resume.updated ? `（${fmtClock(j.resume.updated, true)}）` : ""}，开始后从这里接着跑`) : "",
       kv("原始键", h`<span class="mono">status=${j.status} stage=${j.stage || '""'}</span>`),
     ];
     const right = [
@@ -351,7 +370,8 @@
     }
     if (j.status === "pending") {
       const pf = pfFor(j) ? pfShort(pfFor(j)) : "";
-      return h`<p class="prog">${pos ? `队列第 ${pos} 位` : DASH}${pausedSt() ? "（暂停中）" : ""}</p>${j.stage === "retry" ? h`<p class="prog">${stageLabel("retry")}（第 ${j.retries} 次）</p>` : ""}${pf ? h`<p class="prog prog--pf">${pf}</p>` : ""}`;
+      const kept = keptText(j);
+      return h`<p class="prog">${pos ? `队列第 ${pos} 位` : DASH}${pausedSt() ? "（暂停中）" : ""}</p>${j.stage === "retry" ? h`<p class="prog">${stageLabel("retry")}（第 ${j.retries} 次）</p>` : ""}${j.stage === "paused" && !kept ? h`<p class="prog">已暂停，从头再跑</p>` : ""}${kept ? h`<p class="prog prog--pf">${kept}</p>` : ""}${pf ? h`<p class="prog prog--pf">${pf}</p>` : ""}`;
     }
     return h`<p class="prog">${j.finished_at ? `结束 ${fmtClock(j.finished_at, true)}` : DASH}</p>`;
   }
@@ -387,6 +407,7 @@
     // the same word the status mark two lines up already says.
     if (ACTIVE.has(j.status)) bits.push(ladderState(j).preamble ? "准备中" : (stageShort(j.stage) || statusLabel(j.status)));
     else if (j.stage === "retry") bits.push(stageLabel("retry"));
+    if (j.status === "pending" && keptShort(j)) bits.push(keptShort(j));
     if (j.status === "pending" && pfFor(j) && pfShort(pfFor(j))) bits.push(pfShort(pfFor(j)));
     if (params(j).preset) bits.push(params(j).preset);
     bits.push(sizeText(j));
@@ -410,6 +431,8 @@
     const ce = S.cancelErr.get(j.id);
     const k = "n:" + j.id;
     const can = j.stage !== "cancelling";
+    // paused with this one let run to its end: it can still be stopped now
+    const stoppable = pausedSt() && j.status === "running" && !["cancelling", "pausing"].includes(j.stage);
     const pf = pfCur();
     const next = pf && pf.job_id !== j.id ? pf : null;
     // grain/server.py runs one job at a time: this job's grain synthesis is
@@ -430,11 +453,12 @@ ${ladderHtml(j, false)}
 ${m.display ? h`<p class="now__line mono">${m.display}</p>` : ""}
 ${j.source ? h`<p class="now__line mono">${j.source}</p>` : ""}
 <p class="now__facts">${facts}</p>
-${pausedSt() ? h`<p class="now__line now__wait">队列已暂停（${fmtClock(pausedSt().since)} 起）：这一个跑完后不再开始新的。</p>` : ""}
+${j.stage === "pausing" ? h`<p class="now__line now__wait">正在停下：已完成的部分保留，点「继续队列」后从那里接着跑。</p>`
+  : pausedSt() ? h`<p class="now__line now__wait">队列已暂停（${fmtClock(pausedSt().since)} 起）：这一个跑完后不再开始新的。</p>` : ""}
 ${queued ? h`<p class="now__line now__wait">颗粒合成排在下一集的提前降噪后面（grain 服务一次只跑一个任务），降噪完就开始。</p>` : ""}
 ${next ? h`<p class="now__next"><span class="now__nextk">下一集</span> <span class="mono">${next.source}</span>：${pfLong(next)}</p>` : ""}
 ${ce ? h`<p class="row__err">${ce}</p>` : ""}
-<div class="btnrow"><button type="button" class="btn" data-log="${j.id}" data-k="${k}:log">日志</button>${can ? h`<button type="button" class="btn" data-cancel="${j.id}" data-k="${k}:cancel">取消</button>` : ""}<button type="button" class="btn" data-nowdetail="${j.id}" aria-expanded="${String(!!open)}" aria-controls="nd-${j.id}" data-k="${k}:det">${open ? "收起" : "详情"}</button></div>
+<div class="btnrow"><button type="button" class="btn" data-log="${j.id}" data-k="${k}:log">日志</button>${can ? h`<button type="button" class="btn" data-cancel="${j.id}" data-k="${k}:cancel">取消</button>` : ""}${stoppable ? h`<button type="button" class="btn" data-stopnow="${j.id}" data-k="${k}:stop">立即停</button>` : ""}<button type="button" class="btn" data-nowdetail="${j.id}" aria-expanded="${String(!!open)}" aria-controls="nd-${j.id}" data-k="${k}:det">${open ? "收起" : "详情"}</button></div>
 <div class="now__detail" id="nd-${j.id}"${open ? "" : raw(" hidden")}>${open ? detailHtml(j, "n", false) : ""}</div>
 </article>`;
   }
@@ -583,7 +607,7 @@ ${ce ? h`<p class="row__err">${ce}</p>` : ""}
     b.textContent = on ? "继续队列" : "暂停队列";
     b.setAttribute("aria-pressed", String(on));
     b.title = on ? `${fmtClock(pausedSt().since, true)} 起暂停；点一下恢复，排队的任务按顺序接着跑`
-      : "正在跑的任务跑完，之后不再开始新的；重启后仍然暂停";
+      : "选择让正在跑的任务跑完再停，或立即停下并保留进度；重启后仍然暂停";
   }
 
   function render() {
@@ -780,18 +804,81 @@ ${ce ? h`<p class="row__err">${ce}</p>` : ""}
     S.ctl.now();
   }
 
-  // No confirm: pausing loses nothing and is undone by the same button.
-  async function togglePause() {
-    const resume = !!pausedSt();
+  // What "立即停" throws away for the job at this stage: only the work in
+  // flight (app/resume.py keeps the rest).
+  function pauseLoss(j) {
+    switch (j.stage) {
+      case "denoising": return `它正在降噪（${Math.floor(pct(j))}%）：降噪没法中途续，继续后从头再降。`;
+      case "grain_analyse": return "它正在做噪点分析：继续后重做（几分钟）。";
+      case "scenedetect": return "它正在做场景检测：继续后重做。";
+      case "probing": return "正在探测的几段继续后重做，探测完的保留。";
+      case "encoding": return "正在编码的几段继续后重做，编码完的保留。";
+      case "verifying": case "grain": return "所有分段都编码完了：继续后只重做拼接、校验和颗粒合成。";
+      default: return "";
+    }
+  }
+
+  // The dialog lines about stopping the running job j now.
+  function stopNowBody(j) {
+    const shots = engineOf(j) === "optimizer";
+    return [
+      shots
+        ? "「立即停」：它现在停下回到队首，已完成的步骤和分段（降噪、分镜、探测、编码）都保留，点「继续队列」后从那里接着跑。下一集的提前准备也会停下，做完的部分保留。"
+        : "「立即停」：它现在停下回到队首；av1an 引擎不保留进度，继续后从头再跑。",
+      shots ? pauseLoss(j) : "",
+    ].filter(Boolean);
+  }
+
+  async function postPause(resume, now) {
     try {
-      const r = await api(resume ? "/api/queue/resume" : "/api/queue/pause", { method: "POST" });
+      const r = resume ? await api("/api/queue/resume", { method: "POST" })
+        : await api("/api/queue/pause", { json: { now } });
       if (S.status) S.status.paused = r ? r.paused : null;
-      notice(resume ? "队列已继续" : "队列已暂停：正在跑的任务会跑完，之后不再开始新的");
+      notice(resume ? "队列已继续"
+        : now ? "队列已暂停：正在跑的任务正在停下，进度保留"
+        : "队列已暂停：正在跑的任务会跑完，之后不再开始新的");
     } catch (err) {
       notice(failText(resume ? "继续失败" : "暂停失败", err), "err");
     }
     render();
     S.ctl.now();
+  }
+
+  async function togglePause() {
+    const resume = !!pausedSt();
+    let now = false;
+    // Pausing an idle queue, or resuming, needs no choice and loses nothing.
+    const live = !resume ? (S.active || []).filter((j) => j.status === "running" && j.stage !== "pausing") : [];
+    if (live.length) {
+      const j = live[0];
+      const ans = await confirmDlg({
+        title: "暂停队列",
+        body: [`正在跑：${jobName(j)}（${stageWord(j)}）。`, "「跑完这一集再停」：它照常跑完，之后不再开始新的。",
+          ...stopNowBody(j)],
+        cancel: "返回",
+        alt: "跑完这一集再停",
+        confirm: "立即停（保留进度）",
+        danger: false,
+      });
+      if (!ans) return;
+      now = ans === true;
+    }
+    await postPause(resume, now);
+  }
+
+  // The running job's own 立即停, while the queue is paused already (its
+  // operator chose 跑完这一集再停 and changed their mind).
+  async function stopNow(id) {
+    const j = (S.active || []).find((x) => x.id === id);
+    if (!j) return;
+    const ok = await confirmDlg({
+      title: "立即停",
+      body: [`正在跑：${jobName(j)}（${stageWord(j)}）。`, ...stopNowBody(j)],
+      cancel: "返回",
+      confirm: "立即停（保留进度）",
+      danger: false,
+    });
+    if (ok) await postPause(false, true);
   }
 
   async function prune() {
@@ -840,6 +927,8 @@ ${ce ? h`<p class="row__err">${ce}</p>` : ""}
       renderNow();
     } else if (d.cancel) {
       cancelJob(d.cancel);
+    } else if (d.stopnow) {
+      stopNow(d.stopnow);
     } else if (d.log) {
       // A navigation, not an api() call: GET /api/jobs/{id}/log is unkeyed
       // (api.py get_log has no _auth), which is the only reason a plain new

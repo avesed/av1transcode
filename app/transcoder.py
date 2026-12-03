@@ -433,8 +433,13 @@ def run_full_transcode(
     progress_cb: Optional[Callable[[float], None]] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
     stage_cb: Optional[Callable[[str], None]] = None,
+    resume=None,
 ) -> None:
-    """Execute the full encode of a plan: DV preprocessing, av1an, mux, metadata."""
+    """Execute the full encode of a plan: DV preprocessing, av1an, mux, metadata.
+
+    resume: the job's kept progress (app/resume.py Resume), or None. With it, the RPU, the grain analysis and
+    denoised base, the scdet pass and every finished shot's probes and encode are kept in its directory - not
+    removed by this function's cleanup - and taken from there when the job runs again."""
     from app import dovi  # local import avoids cycles
 
     work_dir = settings.dirs.work
@@ -451,18 +456,28 @@ def run_full_transcode(
         p5_meta = bool(plan.p5 and dovi_cfg.enabled and settings.transcode.hdr.preserve)
         rpu_file = plan.rpu_path
         if rpu_file is None and p5_meta:
-            rpu_file = work_dir / f"{source.stem}.p5_{time.time_ns()}.rpu"
-            tmp_files.append(rpu_file)
+            if resume is not None:
+                rpu_file = resume.dir / "p5.rpu"
+            else:
+                rpu_file = work_dir / f"{source.stem}.p5_{time.time_ns()}.rpu"
+                tmp_files.append(rpu_file)
         rpu_ok = False
         if rpu_file is not None:
             from app import prefetch  # extracted while the job before this one encoded, when it was
 
-            rpu_ok = prefetch.take_rpu(settings, source, info.dovi.profile, rpu_file)
-            if rpu_ok:
-                logger.info("RPU of {} extracted ahead, while the previous job encoded -> {}",
-                            source.name, rpu_file)
+            if resume is not None and resume.get("rpu") == str(rpu_file) and rpu_file.is_file() \
+                    and rpu_file.stat().st_size > 0:
+                rpu_ok = True
+                logger.info("RPU of {} kept from before the job stopped -> {}", source.name, rpu_file)
             else:
-                rpu_ok = dovi.extract_rpu(settings, source, rpu_file, info.dovi.profile)
+                rpu_ok = prefetch.take_rpu(settings, source, info.dovi.profile, rpu_file)
+                if rpu_ok:
+                    logger.info("RPU of {} extracted ahead, while the previous job encoded -> {}",
+                                source.name, rpu_file)
+                else:
+                    rpu_ok = dovi.extract_rpu(settings, source, rpu_file, info.dovi.profile)
+                if rpu_ok and resume is not None:
+                    resume.put("rpu", str(rpu_file))
             if not rpu_ok:
                 logger.warning("RPU extraction failed for {}, continuing without it", source)
         if p5_meta:
@@ -516,7 +531,7 @@ def run_full_transcode(
         try:
             encode_input, grain_ctx = grain_auto.prepare(
                 settings, info, video, bool(plan.p5), encode_input, work_dir, tmp_files,
-                stage_cb, progress_cb, cancel_flag, log_path)
+                stage_cb, progress_cb, cancel_flag, log_path, resume)
         except grain_auto.GrainError as e:   # only a cancel gets here: prepare() degrades everything else
             raise TranscodeError("Job cancelled by user") from e
         if grain_ctx is not None and plan.p5:
@@ -526,9 +541,12 @@ def run_full_transcode(
                         "the engine reads it as HDR10")
 
     # --- av1an encode ---
-    tempdir = work_dir / f"av1an_{time.time_ns()}"
-    tempdir.mkdir(parents=True, exist_ok=True)
-    tmp_files.append(tempdir)
+    if resume is not None and video.engine == "optimizer":
+        tempdir = resume.engine_dir()            # kept with the job's progress; resume.drop() removes it
+    else:
+        tempdir = work_dir / f"av1an_{time.time_ns()}"
+        tempdir.mkdir(parents=True, exist_ok=True)
+        tmp_files.append(tempdir)
 
     def on_progress(pct: float, stats: Optional[dict] = None) -> None:
         if progress_cb:
@@ -546,7 +564,7 @@ def run_full_transcode(
             mux = run_shot_transcode(
                 settings, info, plan, encode_input, output, tempdir,
                 log_path=log_path, progress_cb=on_progress, cancel_flag=cancel_flag,
-                stage_cb=stage_cb,
+                stage_cb=stage_cb, resume=resume,
             )
             # What that mux did to the source's subtitle streams, for the
             # output check below: this engine drops the source's EMPTY

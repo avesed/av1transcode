@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
-from app import config, db
+from app import config, db, resume
 from app.config import Settings
 from app.queue import TranscodeManager
 
@@ -62,6 +62,8 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
             "size_before": job.get("size_before"),
             "size_after": job.get("size_after"),
             "retries": job.get("retries"),
+            # what a waiting job did before it was stopped and goes on from (app/resume.py)
+            "resume": resume.summary(settings, job["id"]) if job["status"] == "pending" else None,
             "created_at": job.get("created_at"),
             "started_at": job.get("started_at"),
             "finished_at": job.get("finished_at"),
@@ -145,10 +147,14 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
 
     # ---------- pause ----------
     @router.post("/queue/pause")
-    def pause_queue(request: Request):
-        """No job starts until resumed; the running ones finish. Kept across a restart."""
+    def pause_queue(request: Request, body: Optional[dict] = None):
+        """No job starts until resumed; the running ones finish - or, with {"now": true}, stop at once and keep
+        their progress (app/resume.py). Kept across a restart."""
         _auth(request)
-        return {"paused": manager.pause("web")}
+        now = (body or {}).get("now", False)
+        if not isinstance(now, bool):
+            raise HTTPException(422, "now must be true or false")
+        return {"paused": manager.pause("web", now=now)}
 
     @router.post("/queue/resume")
     def resume_queue(request: Request):

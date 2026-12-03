@@ -42,6 +42,7 @@ from app import gpuwatch
 from app.analyzer import MediaInfo
 from app.config import Settings, VideoParams
 from app.decisions import TranscodePlan
+from app.resume import Resume
 from app.transcoder import TranscodeError
 
 Shot = Tuple[int, int]  # (start_frame, end_frame), end exclusive
@@ -518,14 +519,16 @@ def run_shot_transcode(
     progress_cb: Optional[Callable[[float, Optional[dict]], None]] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
     stage_cb: Optional[Callable[[str], None]] = None,
+    resume: Optional["Resume"] = None,
 ) -> "MuxReport":
     """Run the full shot-based encode. Mirrors run_av1an's callback contract.
 
     Returns what the final mux did to the source's subtitle streams, which
     the output check needs and cannot work out for itself (see MuxReport).
+    resume: the job's kept progress (app/resume.py), or None.
     """
     enc = ShotEncoder(settings, info, plan, source, output, tempdir, log_path,
-                      progress_cb, cancel_flag, stage_cb)
+                      progress_cb, cancel_flag, stage_cb, resume)
     enc.run()
     return MuxReport(enc.subtitles_dropped, enc.subtitles_added,
                      tuple(e - s for s, e in enc.final_shots))
@@ -886,10 +889,13 @@ class ShotEncoder:
         progress_cb: Optional[Callable[[float, Optional[dict]], None]] = None,
         cancel_flag: Optional[Callable[[], bool]] = None,
         stage_cb: Optional[Callable[[str], None]] = None,
+        resume: Optional["Resume"] = None,
     ) -> None:
         self.settings = settings
         self.info = info
         self.plan = plan
+        # the job's kept progress (app/resume.py): scdet, each shot's probes and encode, as they finish
+        self.resume = resume
         self.source = Path(source)
         self.output = Path(output)
         self.output.parent.mkdir(parents=True, exist_ok=True)
@@ -2173,13 +2179,16 @@ class ShotEncoder:
         """
         scores: List[float] = []
         cmds = self._scdet_cmds()
-        ahead = self._scdet_from_prefetch(cmds)
+        kept = self._scdet_from_resume(cmds)
+        ahead = kept if kept is not None else self._scdet_from_prefetch(cmds)
         if ahead is not None:
             scores = ahead
+        label_used = "ahead"
         for i, (label, args) in enumerate(cmds if ahead is None else []):
             last = i == len(cmds) - 1
             try:
                 scores = self._run_scdet(args)
+                label_used = label
                 if scores:
                     break
                 reason = "produced no frames"
@@ -2192,6 +2201,9 @@ class ShotEncoder:
         if len(scores) != self.total_frames:
             self._log(f"scdet saw {len(scores)} frames, "
                       f"fps x duration estimated {self.total_frames}")
+        if self.resume is not None and kept is None and scores:
+            self.resume.save("scdet.json", {"key": self._scdet_key(cmds), "label": label_used, "scores": scores,
+                                            "pts": self._frame_pts, "mafd": self._frame_mafd})
         self._assert_constant_frame_rate(self._frame_pts)
         self._slots = self._slots_from_pts(self._frame_pts)
         cuts = self._cuts_from_scores(scores, self._frame_mafd)
@@ -2207,6 +2219,26 @@ class ShotEncoder:
         from app import prefetch  # local import: prefetch reaches back into this module
 
         return prefetch.key(self.source, "scdet", [args for _, args in cmds])
+
+    def _scdet_from_resume(self, cmds: List[Tuple[str, List[str]]]) -> Optional[List[float]]:
+        """The scdet pass this job ran before it was stopped (app/resume.py), for exactly these commands."""
+        if self.resume is None:
+            return None
+        got = self.resume.load("scdet.json")
+        try:
+            if got["key"] != self._scdet_key(cmds):
+                return None
+            scores = [float(x) for x in got["scores"]]
+            pts = [float(x) for x in got["pts"]]
+            mafd = [float(x) for x in got["mafd"]]
+        except (TypeError, KeyError, ValueError):
+            return None
+        if not scores or len(pts) != len(scores) or len(mafd) != len(scores):
+            return None
+        self._frame_pts, self._frame_mafd = pts, mafd
+        self._log(f"scdet: {len(scores)} frames kept from before the job stopped")
+        logger.info("optimizer: scene detection of {} kept from before the job stopped", self.source.name)
+        return scores
 
     def _scdet_from_prefetch(self, cmds: List[Tuple[str, List[str]]]) -> Optional[List[float]]:
         """The scores of a scdet pass the prefetch ran while the job before this one encoded (see scdet_ahead),
@@ -3115,17 +3147,25 @@ class ShotEncoder:
             s0, s1 = shots[idx]
             self._dataset_shot(idx, s0, s1, *self._probe_window(s0, s1),
                                svt=result)  # type: ignore[arg-type]
+            if self.resume is not None:
+                self.resume.add_probe(idx, s0, s1, result)  # type: ignore[arg-type]
+
+        kept = self._kept_probes(shots)
+        for idx, rec in kept.items():
+            results[idx] = rec["scores"]
+        todo = [i for i in range(len(shots)) if i not in kept]
 
         def progress(done: int) -> None:
-            self._report(done / max(len(shots), 1) * 100, done, len(shots))
+            n = done + len(kept)
+            self._report(n / max(len(shots), 1) * 100, n, len(shots))
 
-        self._log(f"probing {len(shots)} shots (budget "
+        self._log(f"probing {len(todo)} shots (budget "
                   f"{self._mem_budget_gb():.1f}GB, lp ladder {ladder}), {plan}")
         stop, peak = self._start_mem_sampler()
         try:
-            self._schedule(list(range(len(shots))), phase="probing", cost=cost,
+            self._schedule(todo, phase="probing", cost=cost,
                            run_one=run_one, on_done=on_done, progress=progress,
-                           max_conc=self._max_probe_concurrency(len(shots)),
+                           max_conc=self._max_probe_concurrency(len(todo) or 1),
                            ladder=ladder,
                            cpu_charge=self.opt.probe_cpu_charge)
         finally:
@@ -3138,6 +3178,17 @@ class ShotEncoder:
                 f"{spent / len(results):.2f} per shot "
                 f"(a full grid would have been {len(grid)}){self._zc_summary()}")
         return results
+
+    def _kept_probes(self, shots: List[Shot]) -> Dict[int, dict]:
+        """The shots this job probed before it was stopped (app/resume.py), still spanning the same frames."""
+        if self.resume is None:
+            return {}
+        kept = self.resume.probes_for(shots)
+        if kept:
+            self._log(f"probing: {len(kept)} of {len(shots)} shot(s) kept from before the job stopped")
+            logger.info("optimizer: {} of {} shot(s) probed before the job stopped; probing the other {}",
+                        len(kept), len(shots), len(shots) - len(kept))
+        return kept
 
     def _max_probe_concurrency(self, n_tasks: int) -> int:
         """Hard cap on probes in flight; the budget decides the real number."""
@@ -3866,6 +3917,17 @@ class ShotEncoder:
                                     "seeded": 0, "walked": 0}
         qsv_spent = [0]
         lock = threading.Lock()
+        # what this job probed before it was stopped: its scores, and the line it was fitting
+        kept = self._kept_probes(shots)
+        for idx, rec in kept.items():
+            samples[idx] = rec["scores"]
+            if rec.get("pair"):
+                pairs.append(tuple(float(x) for x in rec["pair"]))   # type: ignore[arg-type]
+            if rec.get("seed") is not None:
+                state["seeded"] = int(state["seeded"]) + 1
+        if len(pairs) >= self._VERIFY_MIN_PAIRS:
+            state["fit"] = self._refit_verified(list(pairs))
+        todo = [i for i in range(len(shots)) if i not in kept]
         self._log(f"verified gpu probing: {len(seeds)} seed shot(s) of "
                   f"{len(shots)}, q grid {qgrid}")
 
@@ -3917,6 +3979,10 @@ class ShotEncoder:
             self._dataset_shot(idx, s0, s1, *self._probe_window(s0, s1),
                                svt=scores, qsv=qs if q_star is not None else None,
                                qsv_bpf=bpf, seed=seed)
+            if self.resume is not None:
+                pair = ([q_star, lb, crf_star] if q_star is not None and lb is not None
+                        and crf_star is not None else None)
+                self.resume.add_probe(idx, s0, s1, scores, pair=pair, seed=seed)
             with lock:
                 samples[idx] = scores
                 if seed is not None:
@@ -3958,11 +4024,11 @@ class ShotEncoder:
 
         stop, peak = self._start_mem_sampler()
         try:
-            self._schedule(list(range(len(shots))), phase="probing", cost=cost,
+            self._schedule(todo, phase="probing", cost=cost,
                            run_one=run_one, on_done=lambda *_: None,
-                           progress=lambda d: self._report(d / max(len(shots), 1) * 100,
-                                                           d, len(shots)),
-                           max_conc=self._max_probe_concurrency(len(shots)),
+                           progress=lambda d: self._report((d + len(kept)) / max(len(shots), 1) * 100,
+                                                           d + len(kept), len(shots)),
+                           max_conc=self._max_probe_concurrency(len(todo) or 1),
                            ladder=ladder, cpu_charge=self.opt.probe_cpu_charge)
         finally:
             stop.set()
@@ -5180,7 +5246,15 @@ class ShotEncoder:
         """
         ladder = self._lp_ladder()
         ivf_paths: Dict[int, Path] = {}
-        done_frames = [0]
+        # the shots this job encoded before it was stopped (app/resume.py): same frames, same CRF, file intact
+        if self.resume is not None:
+            ivf_paths.update(self.resume.encoded_for(shots, chosen, self.video.crf))
+            if ivf_paths:
+                self._log(f"encoding: {len(ivf_paths)} of {len(shots)} shot(s) kept from before the job stopped")
+                logger.info("optimizer: {} of {} shot(s) encoded before the job stopped; encoding the other {}",
+                            len(ivf_paths), len(shots), len(shots) - len(ivf_paths))
+        kept_frames = sum(shots[i][1] - shots[i][0] for i in ivf_paths)
+        done_frames = [kept_frames]
         t0 = time.monotonic()
         self._heaviest_cmd = (0.0, "")
         with self._slot_lock:
@@ -5200,22 +5274,27 @@ class ShotEncoder:
         def on_done(idx: int, result: object) -> None:
             ivf_paths[idx] = result         # type: ignore[assignment]
             done_frames[0] += shots[idx][1] - shots[idx][0]
+            if self.resume is not None:
+                s0, s1 = shots[idx]
+                self.resume.add_encoded(idx, s0, s1, float(chosen.get(idx, self.video.crf)),
+                                        result)  # type: ignore[arg-type]
 
         def progress(_done: int) -> None:
             elapsed = max(time.monotonic() - t0, 1e-6)
             frames = done_frames[0]
             self._report(frames / max(self.total_frames, 1) * 100, frames,
-                         self.total_frames, fps=frames / elapsed)
+                         self.total_frames, fps=(frames - kept_frames) / elapsed)
 
         self._log(
             f"encoding {len(shots)} shots (budget {self._mem_budget_gb():.1f}GB / "
             f"{self._cores()} cpu units, lp ladder {ladder}, longest shot "
             f"{longest}f -> {self._est_encode_gb(longest, ladder[0]):.1f}GB)")
+        todo = [i for i in range(len(shots)) if i not in ivf_paths]
         stop, peak = self._start_mem_sampler()
         try:
-            self._schedule(list(range(len(shots))), phase="encoding", cost=cost,
+            self._schedule(todo, phase="encoding", cost=cost,
                            run_one=run_one, on_done=on_done, progress=progress,
-                           max_conc=self._max_concurrency(len(shots)),
+                           max_conc=self._max_concurrency(len(todo) or 1),
                            ladder=ladder)
         finally:
             stop.set()
@@ -6737,6 +6816,8 @@ class ShotEncoder:
             shots = self.detect_shots()
             self.final_shots = list(shots)
             self._log(f"{len(shots)} shot(s) from scene detection")
+            if self.resume is not None:
+                self.resume.put("shots", len(shots))
             # Probe the source's video lead once, here, rather than letting
             # the first few probe workers all discover it at the same time.
             self._lead_of(self.source)

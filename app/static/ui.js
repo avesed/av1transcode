@@ -170,6 +170,10 @@ var STAGE = {
   verifying:   { cn: "成品质量校验中", short: "校验" },
   grain:       { cn: "合成颗粒",     short: "合成" },
   cancelling:  { cn: "取消中…",      short: "取消" },
+  // "立即暂停": the running job stops and goes back to the queue with what it
+  // finished kept (app/resume.py)
+  pausing:     { cn: "暂停中…",      short: "暂停" },
+  paused:      { cn: "已暂停（保留进度）", short: "暂停" },
   retry:       { cn: "准备重试",     short: "重试" },
   done:        { cn: "已完成",       short: "完成" },
   failed:      { cn: "失败",         short: "失败" },
@@ -347,6 +351,8 @@ function ensureDlg(id, cls) {
 // false, and the cancel button is what holds focus when it opens.
 //   confirmDlg({ title, body: "…" | ["…","…"], confirm: "清除历史记录",
 //                cancel: "取消", danger: true })
+// opts.alt adds a second choice between the two, resolving "alt" (the queue
+// page's pause: finish this episode first, or stop it now).
 function confirmDlg(opts) {
   opts = opts || {};
   var dlg = ensureDlg("confirmDlg", "dlg dlg--confirm");
@@ -356,6 +362,7 @@ function confirmDlg(opts) {
 <div class="dlg__body">${body.map(function (p) { return h`<p>${p}</p>`; })}</div>
 <div class="dlg__foot">
   <button type="button" class="btn" data-act="cancel" autofocus>${opts.cancel || "取消"}</button>
+  ${opts.alt ? h`<button type="button" class="btn" data-act="alt">${opts.alt}</button>` : ""}
   <button type="button" class="${danger}" data-act="ok">${opts.confirm || "确定"}</button>
 </div>`;
   return new Promise(function (resolve) {
@@ -368,6 +375,8 @@ function confirmDlg(opts) {
     }
     dlg.querySelector('[data-act="ok"]').addEventListener("click", function () { finish(true); });
     dlg.querySelector('[data-act="cancel"]').addEventListener("click", function () { finish(false); });
+    var alt = dlg.querySelector('[data-act="alt"]');
+    if (alt) alt.addEventListener("click", function () { finish("alt"); });
     dlg.addEventListener("close", function () { finish(false); }, { once: true });
     openDlg(dlg);
   });

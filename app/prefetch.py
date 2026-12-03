@@ -371,6 +371,7 @@ class Prefetcher:
         self._thread: Optional[threading.Thread] = None
         self._tried: set = set()                       # job ids already prefetched (or attempted)
         self._stop = threading.Event()
+        self._halt = threading.Event()                 # the queue was paused now: stop the one in flight
         self._lock = threading.Lock()
         self._state: Optional[dict] = None             # the last prefetch, for status(); under _state_lock
         self._state_lock = threading.Lock()
@@ -387,6 +388,7 @@ class Prefetcher:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
+            self._halt.clear()
             job = self.store.peek_pending()
             if not job or job["id"] == running_jid or job["id"] in self._tried:
                 return False
@@ -437,7 +439,7 @@ class Prefetcher:
                     self._state["steps"].append({"stage": stage, **detail})
 
         def cancel() -> bool:
-            if self._stop.is_set():
+            if self._stop.is_set() or self._halt.is_set():
                 return True
             now = time.monotonic()
             if now - polled[0] >= _POLL_S:
@@ -470,6 +472,10 @@ class Prefetcher:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def halt(self) -> None:
+        """Stop the prefetch in flight, if any (the queue was paused now); the next kick starts afresh."""
+        self._halt.set()
 
     def join(self, timeout: Optional[float] = None) -> None:
         t = self._thread

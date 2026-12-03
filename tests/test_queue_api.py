@@ -739,6 +739,30 @@ def test_pause_and_resume_over_the_api(settings, store):
     assert client.get("/api/status").json()["paused"] is None
 
 
+def test_pause_now_over_the_api_stops_the_running_job_and_a_waiting_one_shows_its_kept_progress(settings, store):
+    from app import db, resume
+
+    run = store.create(source="/media/in/run.mkv", preset="balanced")
+    store.update(run, status=db.RUNNING, stage="encoding")
+    wait = store.create(source="/media/in/wait.mkv", preset="balanced")
+    d = resume.dir_of(settings, wait)
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({"fingerprint": "x", "shots": 10, "grain_analyse": {"on": False}}))
+    (d / "probes.jsonl").write_text("".join(json.dumps({"idx": i, "s0": i, "s1": i + 1, "scores": {}}) + "\n"
+                                            for i in range(4)))
+    client = _client(settings, store)
+    assert client.post("/api/queue/pause", json={"now": "yes"}).status_code == 422
+    assert store.get(run)["stage"] == "encoding"
+    assert client.post("/api/queue/pause", json={"now": True}).json()["paused"]["by"] == "web"
+    assert store.get(run)["stage"] == "pausing"
+    store.set_stage(run, "probing")                        # the engine does not write over it
+    assert store.get(run)["stage"] == "pausing"
+    jobs = {j["id"]: j for j in client.get("/api/jobs").json()}
+    assert jobs[run]["resume"] is None
+    kept = jobs[wait]["resume"]
+    assert kept["shots"] == 10 and kept["probed"] == 4 and kept["encoded"] == 0 and kept["analysed"]
+
+
 def test_a_pause_from_the_command_line_reaches_the_server(settings, store):
     """`cli pause` runs in a process of its own: the server sees the same file."""
     from app import queue as queue_mod

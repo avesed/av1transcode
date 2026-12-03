@@ -179,12 +179,13 @@ class JobStore:
         return n > 0
 
     def set_stage(self, jid: str, stage: str) -> bool:
-        """The engine's stage report. It never overwrites "cancelling": that
-        stage is how a cancel reaches the process running the job when it came
-        from another one (cli cancel), and an engine moving on from probing to
-        encoding used to erase it before the worker could see it."""
+        """The engine's stage report. It never overwrites "cancelling" or
+        "pausing": those stages are how a cancel or a pause reaches the process
+        running the job when it came from another one (cli cancel, cli pause
+        --now), and an engine moving on from probing to encoding used to erase
+        it before the worker could see it."""
         with self._cursor() as cur:
-            cur.execute("UPDATE jobs SET stage=? WHERE id=? AND stage IS NOT 'cancelling'",
+            cur.execute("UPDATE jobs SET stage=? WHERE id=? AND (stage IS NULL OR stage NOT IN ('cancelling', 'pausing'))",
                         (stage, jid))
             n = cur.rowcount
             self._conn.commit()

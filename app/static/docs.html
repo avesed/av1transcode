@@ -907,7 +907,7 @@
 <h3 id="g-statuses">状态</h3>
 <div class="def" id="g-status-pending">
   <h4 class="def__name"><span class="mark" data-state="pending"><i></i>排队</span> <code>pending</code></h4>
-  <div class="def__body"><p>等空闲的 worker。worker 按提交时间从早到晚取，最早提交的先跑。刚提交的作业、失败后等<a href="#g-retry">重试</a>的作业（阶段是准备重试）、服务重启时被打断的作业，都在这个状态。</p>
+  <div class="def__body"><p>等空闲的 worker。worker 按提交时间从早到晚取，最早提交的先跑。刚提交的作业、失败后等<a href="#g-retry">重试</a>的作业（阶段是准备重试）、服务重启时被打断的作业、被「立即停」停下的作业（阶段是已暂停），都在这个状态。后三种带着<a href="#g-resume">保留的进度</a>，队列页在它们的进度一栏写「保留进度：…」。</p>
     <p>排队中的作业一取消就变成已取消，不会再被取走。</p></div>
 </div>
 <div class="def" id="g-status-analyzing">
@@ -976,6 +976,15 @@
   <p class="def__dflt">简称「取消」</p>
   <div class="def__body"><p>已经请求取消一个转码中的作业，等引擎在下一次检查时停下；取消来自网页、API 还是命令行都一样。引擎换阶段时不会把它改掉。这时「取消」按钮不再显示，阶段条上不亮任何一段。</p></div>
 </div>
+<div class="def" id="g-stage-pausing">
+  <h4 class="def__name">暂停中… <code>pausing</code></h4>
+  <p class="def__dflt">简称「暂停」</p>
+  <div class="def__body"><p>已经请求<a href="#api-pause">立即停</a>一个转码中的作业，等引擎在下一次检查时停下。引擎换阶段时不会把它改掉。这时还能「取消」，取消优先，进度不保留。</p></div>
+</div>
+<div class="def" id="g-stage-paused">
+  <h4 class="def__name">已暂停（保留进度） <code>paused</code></h4>
+  <div class="def__body"><p>作业被立即停下，回到排队（排在原来的位置，也就是队首），带着<a href="#g-resume">保留的进度</a>。半成品已删除，开始时间和进度清零；继续队列后它第一个被取走，从保留的进度接着跑。</p></div>
+</div>
 <div class="def" id="g-stage-retry">
   <h4 class="def__name">准备重试 <code>retry</code></h4>
   <div class="def__body"><p>上一次尝试失败，作业回到排队，等再跑一次。队列页写成「准备重试（第 N 次）」，N 是 <code>retries</code>。见<a href="#g-retry">重试 N 次</a>。</p></div>
@@ -1014,7 +1023,14 @@
   <h4 class="def__name">重试 N 次</h4>
   <div class="def__body"><p>一次尝试失败后，作业回到排队，阶段是准备重试，<code>retries</code> 加 1，<code>error</code> 记下这次的原因（队列页用红字显示）。<code>workers.max_retries</code>（默认 2）是自动重试的上限，所以一个作业最多跑 1 + <code>max_retries</code> 次；<code>retries</code> 已经等于 <code>max_retries</code> 的作业正在最后一次尝试，再失败就停在失败。</p>
     <p>界面只写「重试 N 次」，不写「N/2」：<code>max_retries</code> 不在任何 API 返回里，照抄 config.yaml 的默认值，哪天改了配置就会说错。</p>
-    <p>每次重试都从头开始：新的工作目录，分镜、探测全部重跑，没有断点续跑。服务重启时正在跑的作业也回到排队、从头开始，但不算一次重试（<code>retries</code> 不变）。</p></div>
+    <p>重试从上一次尝试<a href="#g-resume">保留的进度</a>接着跑（优化器引擎），不从头开始。服务重启时正在跑的作业也回到排队、同样接着跑，但不算一次重试（<code>retries</code> 不变）。av1an 引擎没有断点，重试和重启都从头开始。</p></div>
+</div>
+<div class="def" id="g-resume">
+  <h4 class="def__name">保留进度</h4>
+  <div class="def__body"><p>优化器引擎的作业边跑边把做完的东西记在工作目录的 <code>resume/&lt;作业 id&gt;/</code> 下：RPU、噪点分析的结论、降噪结果、分镜，以及每一段的探测分数和编码文件（每段做完就记一行）。作业被<a href="#api-pause">立即停</a>、服务重启打断或一次尝试失败后，再开始时这些都直接拿来用，只做还没做的段。</p>
+    <p>停下时丢掉的只有正在做的那部分：正在探测或编码的几段、还没做完的降噪（grain 服务一次写一个整文件，不能续）、做到一半的噪点分析或分镜。分段全部编码完以后的步骤（拼接、混流、成品校验、颗粒合成，几分钟）每次都重做。</p>
+    <p>只在还对得上时才用：源文件（路径、大小、修改时间）、预设的视频参数、优化器 / grain_auto / 杜比视界设置任何一项变了，整份进度作废、从头开始；某一段的帧范围变了，那段重新探测；某一段选出的 CRF 变了，那段重新编码。只影响速度或调度的设置（并行数、线程、显存预算、GPU 监视、抽验段数等）可以在暂停期间改，不影响保留的进度。部署新镜像也一样，除非新版本改了这些步骤的产物。</p>
+    <p>作业完成、被取消或失败到底时，它的进度目录删除；服务启动时，不在排队里的作业留下的进度目录也删除。4K 一集的降噪结果约 8 GB，保留期间占工作盘。</p></div>
 </div>
 <div class="def" id="g-times">
   <h4 class="def__name">等待 / 已跑 / 用时</h4>
@@ -1270,7 +1286,8 @@ python3 -m app.cli process &lt;file&gt; -p compact
 python3 -m app.cli scan                    # 把输入目录里没做过的文件入队
 python3 -m app.cli scan --preset compact
 python3 -m app.cli presets                 # 查看当前预设
-python3 -m app.cli status / cancel [job_id] / check</pre>
+python3 -m app.cli status / cancel [job_id] / check
+python3 -m app.cli pause [--now] / resume   # 暂停 / 继续队列；--now 让正在跑的立即停、保留进度</pre>
 <p>每个命令都接受 <code>-c/--config &lt;路径&gt;</code>，不给就用程序根目录下的 config.yaml。镜像的入口就是 <code>python3 -m app.cli</code>，默认命令是 <code>run</code>；在容器里跑其他命令：<code>docker exec av1transcode python3 -m app.cli status</code>。</p>
 <div class="def" id="cli-run">
   <h3 class="def__name"><code>run</code></h3>
@@ -1364,7 +1381,8 @@ python3 -m app.cli status / cancel [job_id] / check</pre>
   <h3 class="def__name"><code>/api/queue/pause</code> · <code>/api/queue/resume</code></h3>
   <p class="def__dflt">方法 <code>POST</code> · 需密钥</p>
   <div class="def__body"><p>暂停 / 继续队列。暂停后不再开始新作业，正在转码的照常跑完；排队的作业保持原样和原顺序，不用取消再重提。下一集的提前准备照样在当前集编码时进行。暂停返回 <code>{"paused": {"since": 时间戳, "by": "web"}}</code>，已经暂停时原样返回第一次暂停的时间；继续返回 <code>{"paused": null}</code>。<code>/api/status</code> 的 <code>paused</code> 是同一个值。队列页的「暂停队列 / 继续队列」就是它。</p>
-    <p>暂停状态存在 <code>settings_file</code> 旁边的 <code>paused.json</code> 里，所以重启（比如部署）后仍然暂停，要手动继续。命令行 <code>python -m app.cli pause</code> / <code>resume</code> 改的是同一个文件，正在运行的服务两秒内就会看到。</p></div>
+    <p>请求体 <code>{"now": true}</code>（默认 <code>false</code>，不是布尔值返回 422）：正在转码的作业不跑完，现在就停下，回到排队、排在队首，阶段记为已暂停；它已经做完的部分保留，继续队列后从那里接着跑（见<a href="#g-resume">保留进度</a>）。下一集的提前准备也停下，已经做完的步骤保留。队列页点「暂停队列」时有正在跑的作业，会让你选「跑完这一集再停」还是「立即停（保留进度）」；已经暂停、作业还在跑时，它的块里有「立即停」。</p>
+    <p>暂停状态存在 <code>settings_file</code> 旁边的 <code>paused.json</code> 里，所以重启（比如部署）后仍然暂停，要手动继续。命令行 <code>python -m app.cli pause</code> / <code>resume</code> 改的是同一个文件，正在运行的服务两秒内就会看到；<code>pause --now</code> 同时让正在跑的作业立即停下（写进任务库，运行中的服务一秒内看到）。</p></div>
 </div>
 <div class="def" id="api-prune">
   <h3 class="def__name"><code>/api/jobs/prune</code></h3>

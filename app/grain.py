@@ -21,6 +21,7 @@ a failure after it fails the job, since an output denoised and left without its 
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -404,9 +405,11 @@ def _unlink(*paths: Path) -> None:
 def prepare(settings: Settings, info: MediaInfo, video: VideoParams, p5: bool, encode_input: Path, work_dir: Path,
             tmp_files: List[Path], stage_cb: Optional[Callable[[str], None]] = None,
             progress_cb: Optional[Callable[[float, Optional[dict]], None]] = None,
-            cancel_flag: Optional[Callable[[], bool]] = None, log_path: Optional[Path] = None) -> tuple:
+            cancel_flag: Optional[Callable[[], bool]] = None, log_path: Optional[Path] = None,
+            resume=None) -> tuple:
     """-> (the engine's input, GrainContext or None). None means off: encode encode_input as it is. log_path: the
-    job's log, which gets the service's output lines and what was decided."""
+    job's log, which gets the service's output lines and what was decided. resume: the job's kept progress
+    (app/resume.py): the analysis and the denoised base are taken from it and kept in it."""
     cfg = settings.transcode.grain
     jlog = JobLog(log_path)
     if video.engine != "optimizer":
@@ -432,17 +435,23 @@ def prepare(settings: Settings, info: MediaInfo, video: VideoParams, p5: bool, e
     from app import prefetch  # analysed while the job before this one encoded, when it was
 
     params = _analyse_params(settings, p5, encode_input)
-    dec = prefetch.take_json(settings, "grain_analyse", _analysis_key(encode_input, params))
+    dec = resume.get("grain_analyse") if resume is not None else None
     if dec is not None:
-        jlog.say("INFO", "grain_auto: {} was analysed ahead, while the previous job encoded", info.path.name)
+        jlog.say("INFO", "grain_auto: {} was analysed before the job stopped", info.path.name)
     else:
-        try:
-            dec = svc.run("analyse", params, prog, cancel_flag)
-        except GrainError as e:
-            if cancel_flag is not None and cancel_flag():
-                raise
-            jlog.say("WARNING", "grain_auto: analysis failed, encoding {} as it is: {}", info.path.name, e)
-            return encode_input, None
+        dec = prefetch.take_json(settings, "grain_analyse", _analysis_key(encode_input, params))
+        if dec is not None:
+            jlog.say("INFO", "grain_auto: {} was analysed ahead, while the previous job encoded", info.path.name)
+        else:
+            try:
+                dec = svc.run("analyse", params, prog, cancel_flag)
+            except GrainError as e:
+                if cancel_flag is not None and cancel_flag():
+                    raise
+                jlog.say("WARNING", "grain_auto: analysis failed, encoding {} as it is: {}", info.path.name, e)
+                return encode_input, None
+        if resume is not None:
+            resume.put("grain_analyse", dec)
     if not _dovi_confirmed(dec, dovi):
         jlog.say("WARNING", "grain_auto: the grain service does not apply Dolby Vision RPUs (an image from before "
                  "P5 support); encoding the P5 source {} without grain_auto", info.path.name)
@@ -456,28 +465,50 @@ def prepare(settings: Settings, info: MediaInfo, video: VideoParams, p5: bool, e
         return encode_input, None
 
     stage("denoising")
+    ctx = GrainContext(svc, encode_input, dec, float(video.grain_strength), dovi or None)
+    # with the job's progress kept, the base lives in its directory (the startup sweep of the work root would take
+    # it otherwise) and goes with it; grain.keep_intermediate keeps it in the work root, as before
+    keep_in = resume.dir if resume is not None and not cfg.keep_intermediate else None
+    kept = resume.get("grain_denoise") if resume is not None else None
+    base = Path(kept["base"]) if isinstance(kept, dict) and kept.get("base") else None
+    if base is not None and base.is_file() and base.stat().st_size > 0:
+        jlog.say("INFO", "grain_auto: {} was denoised before the job stopped: {} frames -> {}", info.path.name,
+                 kept.get("frames"), base.name)
+        return base, ctx
     dn_params = _denoise_params(settings, dovi)
     ahead = prefetch.take_json(settings, "grain_denoise", _denoise_key(encode_input, dn_params))
     base = Path(ahead["base"]) if isinstance(ahead, dict) and ahead.get("base") else None
     if base is not None and base.is_file() and base.stat().st_size > 0:
-        if not cfg.keep_intermediate:
+        if keep_in is not None:
+            moved = keep_in / base.name
+            os.replace(base, moved)              # same volume: a rename
+            base = moved
+            resume.put("grain_denoise", {**ahead, "base": str(base)})
+        elif not cfg.keep_intermediate:
             tmp_files.append(base)
         jlog.say("INFO", "grain_auto: {} was denoised ahead, while the previous job encoded: {} frames with {} in "
                  "{} s -> {}{}", info.path.name, ahead.get("frames"), ahead.get("model"), ahead.get("seconds"),
                  base.name, " (HDR10 metadata carried over)" if ahead.get("hdr") else "")
-        return base, GrainContext(svc, encode_input, dec, float(video.grain_strength), dovi or None)
+        return base, ctx
     t0 = time.monotonic()
+    made: List[Path] = []
     try:
-        base, n_dn, model, hdr = _denoised_base(settings, info.path.stem, svc, encode_input, work_dir, dovi, prog,
-                                                cancel_flag, tmp_files)
+        base, n_dn, model, hdr = _denoised_base(settings, info.path.stem, svc, encode_input, keep_in or work_dir,
+                                                dovi, prog, cancel_flag, made)
     except GrainError as e:
+        tmp_files += made
         if cancel_flag is not None and cancel_flag():
             raise
         jlog.say("WARNING", "grain_auto: denoising failed, encoding {} as it is: {}", info.path.name, e)
         return encode_input, None
+    # the base stays out of the cleanup when the job's progress keeps it
+    tmp_files += [p for p in made if keep_in is None or p != base]
+    if keep_in is not None:
+        resume.put("grain_denoise", {"base": str(base), "frames": n_dn, "model": model, "hdr": hdr,
+                                     "seconds": round(time.monotonic() - t0)})
     jlog.say("INFO", "grain_auto: {} frames denoised with {} in {:.0f} s -> {}{}", n_dn, model,
              time.monotonic() - t0, base.name, " (HDR10 metadata carried over)" if hdr else "")
-    return base, GrainContext(svc, encode_input, dec, float(video.grain_strength), dovi or None)
+    return base, ctx
 
 
 def _denoise_params(settings: Settings, dovi: dict) -> dict:

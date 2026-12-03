@@ -261,14 +261,28 @@ def cancel(
 
 
 @app.command()
-def pause(config: Optional[Path] = typer.Option(None, "--config", "-c")) -> None:
-    """Pause the queue: the running job finishes, no new one starts (kept across restarts)."""
-    from app.queue import set_paused
+def pause(
+    now: bool = typer.Option(False, "--now", help="stop the running job now and keep its progress"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Pause the queue: the running job finishes, no new one starts (kept across restarts). With --now the
+    running job stops at once and goes on from where it stopped once the queue is resumed."""
+    from app.queue import pause_running_now, set_paused
 
     settings = load_settings(config)
     st = set_paused(settings, True, "cli")
-    typer.echo(f"Queue paused since {time.strftime('%F %T', time.localtime(st['since']))}; the running job finishes. "
-               "`resume` to go on.")
+    since = time.strftime('%F %T', time.localtime(st['since']))
+    if not now:
+        typer.echo(f"Queue paused since {since}; the running job finishes. `resume` to go on.")
+        return
+    store = db.JobStore(settings)
+    try:
+        jids = pause_running_now(store)
+    finally:
+        store.close()
+    # the service running the job reads stage=pausing within a second and stops it
+    typer.echo(f"Queue paused since {since}; asked {len(jids)} running job(s) to stop now and keep their progress"
+               f"{': ' + ', '.join(j[:8] for j in jids) if jids else ''}. `resume` to go on.")
 
 
 @app.command()

@@ -10,7 +10,7 @@ from typing import Callable, Dict, List, Optional
 from loguru import logger
 
 from app import analyzer as analyzer_mod
-from app import db, decisions, prefetch, sidecars
+from app import db, decisions, prefetch, resume as resume_mod, sidecars
 from app.config import Settings
 from app.transcoder import run_full_transcode
 
@@ -30,6 +30,13 @@ def pause_state(settings: Settings) -> Optional[Dict]:
     except (OSError, ValueError):
         st = {}
     return st if isinstance(st, dict) else {}
+
+
+def pause_running_now(store: "db.JobStore") -> List[str]:
+    """Ask every running job to stop now and keep its progress (stage "pausing", which the engine does not write
+    over and the process running the job reads within a second - also from another process, `cli pause --now`)."""
+    jids = [j["id"] for j in store.list(status=db.RUNNING, limit=1000)]
+    return [jid for jid in jids if store.update(jid, stage="pausing", only_from=(db.RUNNING,))]
 
 
 def set_paused(settings: Settings, paused: bool, by: str = "web") -> Optional[Dict]:
@@ -60,6 +67,7 @@ class TranscodeManager:
         self._threads: list[threading.Thread] = []
         self._next_idx = 0
         self._cancel: set[str] = set()
+        self._pausing: set[str] = set()       # running jobs asked to stop now and keep their progress
         self._shrink_to: Optional[int] = None
         self.on_event: Optional[Callable[[str, str], None]] = None
         # the next job's first steps, run while the current one encodes (app/prefetch.py)
@@ -75,7 +83,10 @@ class TranscodeManager:
         prefetch.tidy(self.settings)    # what a job may still take survives the restart; the rest goes
         recovered = self.store.reset_interrupted()
         if recovered:
-            logger.info("Recovered {} job(s) stuck in running/analyzing -> pending", recovered)
+            logger.info("Recovered {} job(s) stuck in running/analyzing -> pending (they go on from their kept "
+                        "progress)", recovered)
+        # the kept progress of a job that is not waiting any more goes; a waiting job's stays for it
+        resume_mod.sweep(self.settings, (j["id"] for j in self.store.list(status=db.PENDING, limit=100000)))
         st = pause_state(self.settings)
         if st is not None:
             logger.warning("The queue is paused (since {}, by {}): no job starts until it is resumed on the queue "
@@ -110,12 +121,20 @@ class TranscodeManager:
     def worker_count(self) -> int:
         return len(self._threads)
 
-    def pause(self, by: str = "web") -> Optional[Dict]:
-        """No job starts until resume(); the running ones finish (and the next one's prefetch still runs)."""
+    def pause(self, by: str = "web", now: bool = False) -> Optional[Dict]:
+        """No job starts until resume(). The running ones finish - or, with now, stop at once, keep what they have
+        done (app/resume.py) and wait at the head of the queue to go on from it; the next job's prefetch stops
+        then too (it would hold the card)."""
         was = pause_state(self.settings)
         st = set_paused(self.settings, True, by)
         if was is None:
-            logger.info("Queue paused ({}): running jobs finish, no new one starts", by)
+            logger.info("Queue paused ({}): {}", by, "running jobs stop now and keep their progress" if now
+                        else "running jobs finish, no new one starts")
+        if now:
+            for jid in pause_running_now(self.store):
+                self._pausing.add(jid)
+                logger.info("Pause requested for running job {}", jid)
+            self._prefetch.halt()
         return st
 
     def resume(self, by: str = "web") -> None:
@@ -202,6 +221,7 @@ class TranscodeManager:
             job = self.store.get(jid)
             if not job:
                 return 0
+            self._pausing.discard(jid)               # a cancel wins over a pause
             # Pending or analyzing: mark it cancelled now, so no worker picks
             # it up, and the worker analyzing it finds the status changed when
             # it tries to move the job on (_process writes only_from ANALYZING).
@@ -211,6 +231,7 @@ class TranscodeManager:
             if self.store.update(jid, status=db.CANCELLED, stage="cancelled",
                                  finished_at=time.time(),
                                  only_from=(db.PENDING, db.ANALYZING)):
+                resume_mod.Resume.drop_dir(self.settings, jid)
                 self._emit(jid, "cancelled")
                 logger.info("Cancelled job {} (status={})", jid, job.get("status"))
                 return 1
@@ -221,7 +242,11 @@ class TranscodeManager:
                 return 0
             logger.info("Cancel requested for running job {}", jid)
             return 1
+        waiting = [j["id"] for j in self.store.list(status=db.PENDING, limit=100000)]
         n = self.store.cancel_pending()
+        for wid in waiting:
+            if (self.store.get(wid) or {}).get("status") == db.CANCELLED:
+                resume_mod.Resume.drop_dir(self.settings, wid)
         logger.info("Cancelled {} pending job(s)", n)
         return n
 
@@ -290,6 +315,7 @@ class TranscodeManager:
             overrides = (db.loads(raw_params) or {}).get("overrides")
         self.store.update(jid, status=db.ANALYZING, stage="analyzing")
         self._emit(jid, "analyzing")
+        out: Optional[Path] = None
 
         try:
             logger.debug("analyzing {} (job {})", source, jid)
@@ -333,6 +359,12 @@ class TranscodeManager:
 
             out = plan.output_path or (self.settings.dirs.output or source.parent / "av1") / f"{info.path.stem}.av1.mkv"
             out.parent.mkdir(parents=True, exist_ok=True)
+            # what this job did before it was stopped (a pause, a restart, a failed attempt), and where it keeps
+            # what it does now; the shot engine only
+            video = getattr(plan, "params", None) or self.settings.transcode.video
+            res = resume_mod.Resume.open(self.settings, jid, source, plan) if video.engine == "optimizer" else None
+            if res is not None and res.resumed:
+                logger.info("Job {} goes on from its kept progress: {}", jid, resume_mod.summary(self.settings, jid))
             if plan.rpu_path:
                 plan.rpu_path.parent.mkdir(parents=True, exist_ok=True)
             log_path = self.settings.dirs.logs / f"job_{jid}.log"
@@ -362,7 +394,8 @@ class TranscodeManager:
             db_checked = [0.0]
 
             def cancel_flag() -> bool:
-                if jid in self._cancel:
+                # a pause stops the job the way a cancel does; what happens to it afterwards differs
+                if jid in self._cancel or jid in self._pausing:
                     return True
                 now = time.monotonic()
                 if now - db_checked[0] < 1.0:
@@ -373,6 +406,10 @@ class TranscodeManager:
                     logger.info("Job {}: cancel requested from another process", jid)
                     self._cancel.add(jid)
                     return True
+                if row and row.get("stage") == "pausing":
+                    logger.info("Job {}: pause requested from another process", jid)
+                    self._pausing.add(jid)
+                    return True
                 return False
 
             # the job before this one may still be getting it ready (a denoise ahead can run past its end): the job
@@ -380,8 +417,9 @@ class TranscodeManager:
             prefetch.wait(source, cancel_flag, on_stage=stage_cb, on_progress=lambda p: progress_cb(p))
             run_full_transcode(
                 self.settings, info, plan, source, out, log_path,
-                progress_cb=progress_cb, cancel_flag=cancel_flag, stage_cb=stage_cb,
+                progress_cb=progress_cb, cancel_flag=cancel_flag, stage_cb=stage_cb, resume=res,
             )
+            self._pausing.discard(jid)               # it got to the end: nothing to stop any more
 
             if jid in self._cancel:
                 self._cancel.remove(jid)
@@ -389,6 +427,8 @@ class TranscodeManager:
                                   finished_at=time.time())
                 if out.exists():
                     out.unlink()
+                if res is not None:
+                    res.drop()
                 self._emit(jid, "cancelled")
                 logger.info("Job {} cancelled", jid)
                 return
@@ -398,6 +438,8 @@ class TranscodeManager:
                 output_path=str(out), size_after=out.stat().st_size,
                 progress=100.0, finished_at=time.time(),
             )
+            if res is not None:
+                res.drop()
             self._emit(jid, "done")
             logger.info("Job {} done: {}", jid, out)
 
@@ -409,12 +451,32 @@ class TranscodeManager:
             if jid in self._cancel:
                 # cancelled mid-encode: mark cancelled, not failed
                 self._cancel.discard(jid)
+                self._pausing.discard(jid)
                 self.store.update(jid, status=db.CANCELLED, error=str(e),
                                  stage="cancelled", finished_at=time.time())
+                resume_mod.Resume.drop_dir(self.settings, jid)
                 self._emit(jid, "cancelled")
                 logger.info("Job {} cancelled during encoding", jid)
+            elif jid in self._pausing:
+                self._paused(jid, out)
             else:
                 self._fail(jid, str(e), job)
+
+    def _paused(self, jid: str, out: Optional[Path]) -> None:
+        """A job stopped by a pause: back to the head of the queue (it is the oldest pending job), its progress
+        kept for when it runs again. A half-written output goes; the mux makes it again."""
+        self._pausing.discard(jid)
+        if out is not None and out.exists():
+            try:
+                out.unlink()
+            except OSError:
+                pass
+        if self.store.update(jid, status=db.PENDING, stage="paused", started_at=None, progress=0.0,
+                             progress_fps=0, progress_done=0, progress_total=0, error=None,
+                             only_from=(db.RUNNING, db.ANALYZING)):
+            self._emit(jid, "paused")
+            logger.info("Job {} paused; it goes on from its kept progress: {}", jid,
+                        resume_mod.summary(self.settings, jid))
 
     def _cancelled_while_analyzing(self, jid: str) -> None:
         """The job left ANALYZING under this worker: a cancel (from the API,
@@ -427,6 +489,7 @@ class TranscodeManager:
             self._cancel.discard(jid)
             self.store.update(jid, status=db.CANCELLED, error=error,
                               stage="cancelled", finished_at=time.time())
+            resume_mod.Resume.drop_dir(self.settings, jid)
             self._emit(jid, "cancelled")
             logger.info("Job {} cancelled (was failing: {})", jid, error)
             return
@@ -437,12 +500,13 @@ class TranscodeManager:
                                      status=db.PENDING, stage="retry",
                                      started_at=None, only_from=live):
                 return
-            logger.warning("Job {} failed ({}) - will retry ({}/{})",
+            logger.warning("Job {} failed ({}) - will retry ({}/{}), from its kept progress",
                           jid, error, retries + 1, self.settings.workers.max_retries)
         else:
             if not self.store.update(jid, status=db.FAILED, error=error,
                                      stage="failed", finished_at=time.time(), only_from=live):
                 return
+            resume_mod.Resume.drop_dir(self.settings, jid)
             logger.error("Job {} failed after retries: {}", jid, error)
         self._emit(jid, "failed")
 
