@@ -48,7 +48,8 @@
     @media (max-width: 560px){
       .qtools > .btn--solid{ flex: 1 0 100%; }
       .qtools__end{ flex: 1 0 100%; margin-left: 0; }
-      .qtools__end > .btn{ flex: 1 1 0; }
+      /* three quiet buttons on 390px: as wide as their words, none of them wrapping */
+      .qtools__end > .btn{ flex: 1 1 auto; white-space: nowrap; padding: 0 var(--s2); }
     }
 
     /* ---- table columns (>= 900px) */
@@ -156,6 +157,7 @@
     <div class="qtools">
       <button type="button" class="btn btn--solid" data-open="submit">＋ 提交转码</button>
       <div class="qtools__end">
+        <button type="button" class="btn btn--quiet" id="pauseBtn" aria-pressed="false" title="正在跑的任务跑完，之后不再开始新的；重启后仍然暂停">暂停队列</button>
         <button type="button" class="btn btn--quiet" id="cancelAllBtn">取消全部排队</button>
         <button type="button" class="btn btn--quiet" id="pruneBtn" title="删除所有已结束（完成/失败/取消/跳过）的记录">清除历史记录</button>
       </div>

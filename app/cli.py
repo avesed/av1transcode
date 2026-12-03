@@ -216,6 +216,12 @@ def status(config: Optional[Path] = typer.Option(None, "--config", "-c")) -> Non
     settings = load_settings(config)
     store = db.JobStore(settings)
     counts = store.count_by_status()
+    from app.queue import pause_state
+
+    st = pause_state(settings)
+    if st is not None:
+        typer.echo(f"queue PAUSED since {time.strftime('%F %T', time.localtime(st.get('since') or 0))} "
+                   f"(by {st.get('by') or '?'}): `resume` to go on")
     for s, c in counts.items():
         typer.echo(f"{s}: {c}")
     typer.echo("")
@@ -252,6 +258,26 @@ def cancel(
         typer.echo(f"Cancel requested for running job {job_id}; the service stops it at its next check.")
     else:
         typer.echo(f"Cancelled job {job_id}.")
+
+
+@app.command()
+def pause(config: Optional[Path] = typer.Option(None, "--config", "-c")) -> None:
+    """Pause the queue: the running job finishes, no new one starts (kept across restarts)."""
+    from app.queue import set_paused
+
+    settings = load_settings(config)
+    st = set_paused(settings, True, "cli")
+    typer.echo(f"Queue paused since {time.strftime('%F %T', time.localtime(st['since']))}; the running job finishes. "
+               "`resume` to go on.")
+
+
+@app.command()
+def resume(config: Optional[Path] = typer.Option(None, "--config", "-c")) -> None:
+    """Resume a paused queue."""
+    from app.queue import set_paused
+
+    set_paused(load_settings(config), False)
+    typer.echo("Queue resumed.")
 
 
 @app.command()

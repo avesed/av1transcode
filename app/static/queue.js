@@ -213,6 +213,10 @@
     analyzing: "读源信息", rpu: "提取 RPU", grain_analyse: "噪点分析", denoising: "降噪", scenedetect: "分镜",
   };
 
+  // POST /api/queue/pause: no job starts, the running ones finish; kept
+  // across a restart (a deploy comes back paused). {since, by} or null.
+  const pausedSt = () => (S.status && S.status.paused) || null;
+
   // The last prefetch, while it runs or until its job starts; null otherwise.
   const pfCur = () => (S.status && S.status.prefetch && S.status.prefetch.current) || null;
   const pfFor = (j) => { const c = pfCur(); return c && c.job_id === j.id ? c : null; };
@@ -347,7 +351,7 @@
     }
     if (j.status === "pending") {
       const pf = pfFor(j) ? pfShort(pfFor(j)) : "";
-      return h`<p class="prog">${pos ? `队列第 ${pos} 位` : DASH}</p>${j.stage === "retry" ? h`<p class="prog">${stageLabel("retry")}（第 ${j.retries} 次）</p>` : ""}${pf ? h`<p class="prog prog--pf">${pf}</p>` : ""}`;
+      return h`<p class="prog">${pos ? `队列第 ${pos} 位` : DASH}${pausedSt() ? "（暂停中）" : ""}</p>${j.stage === "retry" ? h`<p class="prog">${stageLabel("retry")}（第 ${j.retries} 次）</p>` : ""}${pf ? h`<p class="prog prog--pf">${pf}</p>` : ""}`;
     }
     return h`<p class="prog">${j.finished_at ? `结束 ${fmtClock(j.finished_at, true)}` : DASH}</p>`;
   }
@@ -410,7 +414,8 @@
     const next = pf && pf.job_id !== j.id ? pf : null;
     // grain/server.py runs one job at a time: this job's grain synthesis is
     // queued behind the next one's denoise and its bar sits at 0 until then.
-    const queued = j.stage === "grain" && next && next.state === "running" && next.stage === "denoising";
+    const queued = j.stage === "grain" && next && next.state === "running" && next.stage === "denoising"
+      && !(S.status.prefetch && S.status.prefetch.grain_parallel);
     const facts = [
       params(j).preset ? h`<span>${params(j).preset}</span>` : "",
       ov ? h`<span class="mono">${ov}</span>` : "",
@@ -425,6 +430,7 @@ ${ladderHtml(j, false)}
 ${m.display ? h`<p class="now__line mono">${m.display}</p>` : ""}
 ${j.source ? h`<p class="now__line mono">${j.source}</p>` : ""}
 <p class="now__facts">${facts}</p>
+${pausedSt() ? h`<p class="now__line now__wait">队列已暂停（${fmtClock(pausedSt().since)} 起）：这一个跑完后不再开始新的。</p>` : ""}
 ${queued ? h`<p class="now__line now__wait">颗粒合成排在下一集的提前降噪后面（grain 服务一次只跑一个任务），降噪完就开始。</p>` : ""}
 ${next ? h`<p class="now__next"><span class="now__nextk">下一集</span> <span class="mono">${next.source}</span>：${pfLong(next)}</p>` : ""}
 ${ce ? h`<p class="row__err">${ce}</p>` : ""}
@@ -498,7 +504,8 @@ ${ce ? h`<p class="row__err">${ce}</p>` : ""}
     $("nowCount").textContent = list.length > 1 ? `${list.length} 个` : "";
     $("nowEmpty").hidden = list.length > 0;
     $("nowEmpty").textContent = S.status && S.status.workers_running === false
-      ? "没有作业在跑。worker 停止，排队的任务不会开始。" : "没有作业在跑。";
+      ? "没有作业在跑。worker 停止，排队的任务不会开始。"
+      : pausedSt() ? `没有作业在跑。队列已暂停（${fmtClock(pausedSt().since)} 起），点「继续队列」恢复。` : "没有作业在跑。";
     redraw(host, list.map((j) => ({ key: j.id, html: String(nowHtml(j)) })));
   }
 
@@ -559,17 +566,29 @@ ${ce ? h`<p class="row__err">${ce}</p>` : ""}
     }
     const r = count("running"), a = count("analyzing"), q = count("pending");
     const stopped = S.status.workers_running === false;
+    const paused = !stopped && pausedSt();
     const parts = [stopped ? "worker 停止" : r ? `转码中 ${r}` : "worker 运行中"];
+    if (paused) parts.unshift("已暂停");
     if (a) parts.push(`分析中 ${a}`);
     parts.push(`排队 ${q}`);
     // Stopped workers with a queue is broken, not idle: nothing will move.
-    p.dataset.state = stopped ? "down" : (r || a) ? "run" : "idle";
+    p.dataset.state = stopped ? "down" : paused ? "paused" : (r || a) ? "run" : "idle";
     main.textContent = parts.join(" · ");
     at.textContent = S.lastOk ? ` · ${fmtClock(S.lastOk)} 更新` : "";
   }
 
+  function renderPause() {
+    const b = $("pauseBtn");
+    const on = !!pausedSt();
+    b.textContent = on ? "继续队列" : "暂停队列";
+    b.setAttribute("aria-pressed", String(on));
+    b.title = on ? `${fmtClock(pausedSt().since, true)} 起暂停；点一下恢复，排队的任务按顺序接着跑`
+      : "正在跑的任务跑完，之后不再开始新的；重启后仍然暂停";
+  }
+
   function render() {
     renderPulse();
+    renderPause();
     renderChips();
     if (S.loaded) renderNow();
     renderJobs();
@@ -758,6 +777,20 @@ ${ce ? h`<p class="row__err">${ce}</p>` : ""}
     } catch (err) {
       notice(failText("取消失败", err), "err");
     }
+    S.ctl.now();
+  }
+
+  // No confirm: pausing loses nothing and is undone by the same button.
+  async function togglePause() {
+    const resume = !!pausedSt();
+    try {
+      const r = await api(resume ? "/api/queue/resume" : "/api/queue/pause", { method: "POST" });
+      if (S.status) S.status.paused = r ? r.paused : null;
+      notice(resume ? "队列已继续" : "队列已暂停：正在跑的任务会跑完，之后不再开始新的");
+    } catch (err) {
+      notice(failText(resume ? "继续失败" : "暂停失败", err), "err");
+    }
+    render();
     S.ctl.now();
   }
 
@@ -1099,6 +1132,7 @@ ${ce ? h`<p class="row__err">${ce}</p>` : ""}
     });
     $("pruneBtn").addEventListener("click", prune);
     $("cancelAllBtn").addEventListener("click", cancelQueued);
+    $("pauseBtn").addEventListener("click", togglePause);
 
     $("submitForm").addEventListener("submit", submit);
     $("submitForm").addEventListener("input", (e) => {

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from loguru import logger
 
@@ -11,6 +13,40 @@ from app import analyzer as analyzer_mod
 from app import db, decisions, prefetch, sidecars
 from app.config import Settings
 from app.transcoder import run_full_transcode
+
+
+def _pause_file(settings: Settings) -> Path:
+    return settings.dirs.settings_file.with_name("paused.json")
+
+
+def pause_state(settings: Settings) -> Optional[Dict]:
+    """{"since": epoch, "by": ...} while the queue is paused, else None. A file beside settings.json, so a pause
+    outlives a restart (a deploy comes back up paused) and `cli pause` reaches a running server."""
+    p = _pause_file(settings)
+    try:
+        st = json.loads(p.read_text() or "{}")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        st = {}
+    return st if isinstance(st, dict) else {}
+
+
+def set_paused(settings: Settings, paused: bool, by: str = "web") -> Optional[Dict]:
+    """Pause (no job starts; the running ones finish) or resume the queue. -> the state now."""
+    p = _pause_file(settings)
+    if not paused:
+        p.unlink(missing_ok=True)
+        return None
+    st = pause_state(settings)
+    if st:
+        return st                                      # already paused: keep when and by whom
+    st = {"since": time.time(), "by": by}
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(st))
+    os.replace(tmp, p)
+    return st
 
 
 class TranscodeManager:
@@ -40,6 +76,11 @@ class TranscodeManager:
         recovered = self.store.reset_interrupted()
         if recovered:
             logger.info("Recovered {} job(s) stuck in running/analyzing -> pending", recovered)
+        st = pause_state(self.settings)
+        if st is not None:
+            logger.warning("The queue is paused (since {}, by {}): no job starts until it is resumed on the queue "
+                           "page or with `cli resume`", time.strftime("%F %T", time.localtime(st.get("since") or 0)),
+                           st.get("by") or "?")
         self._spawn_workers(n)
         logger.info("Started {} transcode worker(s)", n)
 
@@ -68,6 +109,24 @@ class TranscodeManager:
 
     def worker_count(self) -> int:
         return len(self._threads)
+
+    def pause(self, by: str = "web") -> Optional[Dict]:
+        """No job starts until resume(); the running ones finish (and the next one's prefetch still runs)."""
+        was = pause_state(self.settings)
+        st = set_paused(self.settings, True, by)
+        if was is None:
+            logger.info("Queue paused ({}): running jobs finish, no new one starts", by)
+        return st
+
+    def resume(self, by: str = "web") -> None:
+        if pause_state(self.settings) is not None:
+            logger.info("Queue resumed ({})", by)
+        set_paused(self.settings, False)
+        with self._condition:
+            self._condition.notify_all()
+
+    def paused(self) -> Optional[Dict]:
+        return pause_state(self.settings)
 
     def prefetch_status(self) -> dict:
         """What the next job's prefetch is doing (app/prefetch.py Prefetcher.status)."""
@@ -174,6 +233,9 @@ class TranscodeManager:
                     return
                 if self._retire_self(idx):
                     return
+                if pause_state(self.settings) is not None:
+                    self._condition.wait(timeout=2)
+                    continue
                 jid = self.store.next_pending()
                 if not jid:
                     self._condition.wait(timeout=2)

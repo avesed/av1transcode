@@ -405,7 +405,8 @@ class Prefetcher:
             row = self.store.get(st["job_id"])
             if not row or row.get("status") != "pending":
                 st = None
-        return {"enabled": self.enabled(), "denoise": bool(getattr(w, "prefetch_denoise", False)), "current": st}
+        return {"enabled": self.enabled(), "denoise": bool(getattr(w, "prefetch_denoise", False)),
+                "grain_parallel": bool(getattr(w, "grain_parallel", False)), "current": st}
 
     def _set(self, **kw: Any) -> None:
         with self._state_lock:

@@ -79,6 +79,7 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
             "jobs": counts,
             "queue_len": counts.get("pending", 0),
             "workers_running": manager.running,
+            "paused": manager.paused(),
             "prefetch": manager.prefetch_status(),
             "dirs": {k: str(v) for k, v in settings.dirs.model_dump().items()},
             "system": {
@@ -141,6 +142,19 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
     def cancel_all(request: Request):
         _auth(request)
         return {"cancelled": manager.cancel()}
+
+    # ---------- pause ----------
+    @router.post("/queue/pause")
+    def pause_queue(request: Request):
+        """No job starts until resumed; the running ones finish. Kept across a restart."""
+        _auth(request)
+        return {"paused": manager.pause("web")}
+
+    @router.post("/queue/resume")
+    def resume_queue(request: Request):
+        _auth(request)
+        manager.resume("web")
+        return {"paused": None}
 
     @router.post("/jobs/prune")
     def prune_jobs(request: Request, body: Optional[dict] = None):
@@ -206,6 +220,7 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
             "av1an_workers": settings.workers.av1an_workers,
             "prefetch_next": settings.workers.prefetch_next,
             "prefetch_denoise": settings.workers.prefetch_denoise,
+            "grain_parallel": settings.workers.grain_parallel,
             "active_worker_count": manager.worker_count(),
         }
 
@@ -220,21 +235,23 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
             raise HTTPException(422, "av1an_workers must be >= 0")
         prefetch_next = body.get("prefetch_next", settings.workers.prefetch_next)
         prefetch_denoise = body.get("prefetch_denoise", settings.workers.prefetch_denoise)
-        if not isinstance(prefetch_next, bool) or not isinstance(prefetch_denoise, bool):
-            raise HTTPException(422, "prefetch_next and prefetch_denoise must be true or false")
+        grain_parallel = body.get("grain_parallel", settings.workers.grain_parallel)
+        if not all(isinstance(v, bool) for v in (prefetch_next, prefetch_denoise, grain_parallel)):
+            raise HTTPException(422, "prefetch_next, prefetch_denoise and grain_parallel must be true or false")
         # persist (merge keeps delete_source intact)
         config.save_user_settings(settings, {"workers": {
             "concurrency": concurrency, "av1an_workers": av1an_workers, "prefetch_next": prefetch_next,
-            "prefetch_denoise": prefetch_denoise,
+            "prefetch_denoise": prefetch_denoise, "grain_parallel": grain_parallel,
         }})
         # apply live
         settings.workers.concurrency = concurrency
         settings.workers.av1an_workers = av1an_workers
         settings.workers.prefetch_next = prefetch_next
         settings.workers.prefetch_denoise = prefetch_denoise
+        settings.workers.grain_parallel = grain_parallel
         manager.set_concurrency(concurrency)
         w = {"concurrency": concurrency, "av1an_workers": av1an_workers, "prefetch_next": prefetch_next,
-             "prefetch_denoise": prefetch_denoise}
+             "prefetch_denoise": prefetch_denoise, "grain_parallel": grain_parallel}
         logger.info("Updated workers: {}", w)
         return {"ok": True, "workers": w}
 

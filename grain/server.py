@@ -8,8 +8,12 @@ av1transcode (profile switch grain_auto) asks it, in order, for:
                                               -> out: VIDEO (an AV1 ivf) with a measured film grain table written in
 Any of the three takes "dovi": {"vulkan_device": ...} for a Dolby Vision profile 5 source: every read of the source
 then applies its RPU (dvsrc.py), and the result says "dovi": true - the caller's proof that it did.
+A denoise or grain job may also say "pair": true (av1transcode's workers.grain_parallel): it then starts beside a
+running job of the other of those two kinds that said so too - the next episode's denoise ahead beside the running
+episode's grain synthesis, which otherwise waited ~25 min for it while the CPU sat idle. Never more than two at once,
+never two of a kind; every other job runs alone, in the order sent (one that could pair may pass one that cannot).
 API (JSON):
-  GET  /health                       {"ok": true, "device", "busy": job id or null, "models": [...]}
+  GET  /health                       {"ok": true, "device", "busy": job id or null, "running": [job ids], "models": [...]}
   POST /jobs {"kind": ..., ...}      {"id"}
   GET  /jobs/<id>                    {"id", "kind", "state": queued|running|done|failed|cancelled, "progress": 0..1,
                                       "result", "error", "log": last lines}
@@ -17,7 +21,8 @@ API (JSON):
                                       far (the caller's next N) and "lines_from": the first one's number (above N
                                       when more than LOG_KEEP went by between two calls)
   POST /jobs/<id>/cancel
-One job runs at a time (one GPU); each runs its work in a subprocess, which a cancel terminates. Paths must lie under
+One job runs at a time (one GPU), but for the pair above; each runs its work in a subprocess, which a cancel
+terminates. Paths must lie under
 GRAIN_ROOTS (default /media) and are the caller's own: this container mounts the same volumes under the same names.
   python3 server.py   (grain service image; GRAIN_PORT 8790, GRAIN_WEIGHTS /weights, RENDER_NODE /dev/dri/renderD128)
 GRAIN_FAST (default 1): a model with a mixed-precision middle in the weights (MIXED) denoises with it and with flows
@@ -39,7 +44,9 @@ DEFAULT_MODEL = os.environ.get("GRAIN_MODEL", "v3g")
 DEV = os.environ.get("DEV", "xpu")
 JOBS = {}
 QUEUE = collections.deque()
+RUNNING = []                                          # the jobs running now: one, or a denoise and a grain as a pair
 LOCK = threading.Condition()
+PAIRS = ("denoise", "grain")
 
 
 def allowed(path, must_exist=False):
@@ -60,6 +67,7 @@ class Job:
         self.log = collections.deque(maxlen=self.LOG_KEEP)
         self.nlog, self.log_lock = 0, threading.Lock()   # nlog: lines ever logged, the numbering ?since= counts in
         self.proc, self.cancelled, self.t0 = None, False, time.time()
+        self.pair = kind in PAIRS and params.get("pair") is True
 
     def add_log(self, line):
         with self.log_lock:
@@ -84,6 +92,8 @@ class Job:
 
 def run_proc(job, cmd, env=None, on_line=None):
     """run one step of a job; every output line goes to the job log (and on_line); a cancel terminates it."""
+    if job.cancelled:                                     # cancelled between being taken and its step starting
+        raise RuntimeError("cancelled")
     job.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
                                 start_new_session=True)
     for line in job.proc.stdout:
@@ -208,21 +218,54 @@ def do_grain(job):
 KINDS = {"analyse": do_analyse, "denoise": do_denoise, "grain": do_grain}
 
 
+def startable(job, running):
+    """Whether job may start beside the jobs running now: alone always; beside one other only as a pair."""
+    if not running:
+        return True
+    if len(running) > 1 or not job.pair:
+        return False
+    return running[0].pair and running[0].kind != job.kind
+
+
+def take_next():
+    """Under LOCK: the first queued job that may start now (dropping cancelled ones), moved to RUNNING; or None."""
+    for job in list(QUEUE):
+        if job.cancelled:
+            QUEUE.remove(job)
+        elif startable(job, RUNNING):
+            QUEUE.remove(job)
+            if RUNNING:
+                other = RUNNING[0]
+                job.add_log(f"runs beside {other.kind} job {other.id} (pair)")
+                print(f"{job.kind} job {job.id} starts beside {other.kind} job {other.id}", flush=True)
+            RUNNING.append(job)
+            job.state = "running"
+            return job
+    return None
+
+
+def run_job(job):
+    try:
+        job.result = KINDS[job.kind](job)
+        job.progress, job.state = 1.0, "done"
+    except Exception as e:                               # noqa: BLE001 - reported to the caller
+        job.state = "cancelled" if job.cancelled else "failed"
+        job.error = f"{type(e).__name__}: {e}"
+    finally:
+        with LOCK:
+            RUNNING.remove(job)
+            LOCK.notify_all()
+
+
 def worker():
+    """Starts each job when it may (take_next), on a thread of its own."""
     while True:
         with LOCK:
-            while not QUEUE:
+            job = take_next()
+            while job is None:
                 LOCK.wait()
-            job = QUEUE.popleft()
-        if job.cancelled:
-            continue
-        job.state = "running"
-        try:
-            job.result = KINDS[job.kind](job)
-            job.progress, job.state = 1.0, "done"
-        except Exception as e:                           # noqa: BLE001 - reported to the caller
-            job.state = "cancelled" if job.cancelled else "failed"
-            job.error = f"{type(e).__name__}: {e}"
+                job = take_next()
+        threading.Thread(target=run_job, args=(job,), daemon=True).start()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -239,8 +282,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            busy = next((j.id for j in JOBS.values() if j.state == "running"), None)
-            return self._send(200, {"ok": True, "device": DEV, "busy": busy, "models": list(MODELS),
+            with LOCK:
+                running = [j.id for j in RUNNING]
+            return self._send(200, {"ok": True, "device": DEV, "busy": running[0] if running else None,
+                                    "running": running, "models": list(MODELS),
                                     "default_model": DEFAULT_MODEL, "fast": [m for m in MODELS if fast_net(m)],
                                     "dovi": True})
         url = urlsplit(self.path)
@@ -292,6 +337,8 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             if job.state == "queued":
                 job.state = "cancelled"
+            with LOCK:
+                LOCK.notify_all()                         # a cancelled queued job may have held others back
             return self._send(200, job.view())
         self._send(404, {"error": "not found"})
 

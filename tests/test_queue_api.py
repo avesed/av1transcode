@@ -7,6 +7,8 @@ below was living.
 import json
 import os
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -641,6 +643,8 @@ GATED = [
     ("post", "/api/jobs", {"json": {"path": "/nope.mkv"}}),
     ("post", "/api/jobs/deadbeef/cancel", {}),
     ("post", "/api/cancel", {}),
+    ("post", "/api/queue/pause", {}),
+    ("post", "/api/queue/resume", {}),
     ("post", "/api/jobs/prune", {"json": {}}),
     ("put", "/api/presets/x", {"json": {}}),
     ("delete", "/api/presets/x", {}),
@@ -697,7 +701,62 @@ def test_status_carries_the_prefetch(settings, store):
     """The queue page shows the next job's prefetch from /api/status alone - no request of its own per poll."""
     settings.workers.concurrency, settings.workers.prefetch_next, settings.workers.prefetch_denoise = 1, True, False
     pf = _client(settings, store).get("/api/status").json()["prefetch"]
-    assert pf == {"enabled": True, "denoise": False, "current": None}
+    assert pf == {"enabled": True, "denoise": False, "grain_parallel": False, "current": None}
+
+
+def test_a_paused_queue_starts_nothing_until_resumed(settings, store, tmp_path, monkeypatch):
+    """The running job finishes; the next one waits - across a restart too - until the queue is resumed."""
+    from app import queue as queue_mod
+
+    src = tmp_path / "E01.mkv"
+    src.write_bytes(b"v")
+    manager = queue_mod.TranscodeManager(settings, store)
+    picked = threading.Event()
+    monkeypatch.setattr(manager, "_process", lambda jid: picked.set())
+    st = manager.pause("web")
+    assert st["by"] == "web" and st["since"] <= time.time()
+    assert manager.pause("cli") == st                      # paused once: when and by whom stay
+    store.create(source=str(src), preset="4k")
+    manager.start()
+    try:
+        assert not picked.wait(3)
+        again = queue_mod.TranscodeManager(settings, store)     # a restart, as a deploy does it
+        assert again.paused() == st
+        manager.resume()
+        assert picked.wait(5)
+        assert manager.paused() is None and queue_mod.pause_state(settings) is None
+    finally:
+        manager.stop()
+
+
+def test_pause_and_resume_over_the_api(settings, store):
+    client = _client(settings, store)
+    assert client.get("/api/status").json()["paused"] is None
+    r = client.post("/api/queue/pause").json()
+    assert r["paused"]["by"] == "web"
+    assert client.get("/api/status").json()["paused"] == r["paused"]
+    assert client.post("/api/queue/resume").json() == {"paused": None}
+    assert client.get("/api/status").json()["paused"] is None
+
+
+def test_a_pause_from_the_command_line_reaches_the_server(settings, store):
+    """`cli pause` runs in a process of its own: the server sees the same file."""
+    from app import queue as queue_mod
+
+    queue_mod.set_paused(settings, True, "cli")
+    client = _client(settings, store)
+    assert client.get("/api/status").json()["paused"]["by"] == "cli"
+    queue_mod.set_paused(settings, False)
+    assert client.get("/api/status").json()["paused"] is None
+
+
+def test_workers_take_grain_parallel(settings, store):
+    client = _client(settings, store)
+    assert client.get("/api/workers").json()["grain_parallel"] is False
+    r = client.put("/api/settings/workers", json={"concurrency": 1, "grain_parallel": True})
+    assert r.status_code == 200 and r.json()["workers"]["grain_parallel"] is True
+    assert settings.workers.grain_parallel is True
+    assert client.put("/api/settings/workers", json={"grain_parallel": "yes"}).status_code == 422
 
 
 def test_browse_refuses_a_relative_path(settings, store):

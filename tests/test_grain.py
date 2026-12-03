@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -215,6 +216,20 @@ def test_a_base_denoised_ahead_is_what_prepare_hands_the_engine(settings, servic
     out, ctx = grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, tmp)
     assert out == base and ctx is not None and base in tmp
     assert [k["kind"] for k in s.calls] == ["denoise", "analyse"]
+
+
+def test_only_the_denoise_ahead_asks_to_run_beside_a_grain_step(settings, service, holey_source):
+    """workers.grain_parallel: the next job's denoise may share the card with the running job's grain synthesis;
+    a job's own denoise never needs to (nothing of the queue's runs beside it)."""
+    s = service(on=True)
+    settings.workers.grain_parallel = True
+    grain.denoise_ahead(settings, False, holey_source, None)
+    settings.transcode.grain.model = "v3s2"                     # not the base made ahead: the job denoises itself
+    grain.prepare(settings, _info(holey_source), _video(), False, holey_source, settings.dirs.work, [])
+    assert [(c["kind"], c.get("pair")) for c in s.calls] == [("denoise", True), ("analyse", None), ("denoise", None)]
+    settings.workers.grain_parallel = False
+    grain.denoise_ahead(settings, False, holey_source, None)
+    assert "pair" not in s.calls[-1]
 
 
 def test_a_base_denoised_ahead_with_another_model_is_not_used(settings, service, holey_source):
@@ -476,6 +491,103 @@ def test_the_server_numbers_a_jobs_lines(monkeypatch):
         assert "lines" not in json.loads(urllib.request.urlopen(base).read())
     finally:
         httpd.shutdown()
+
+
+def _scheduler(monkeypatch):
+    """The server's scheduler with every kind's step replaced by one that runs until released."""
+    srv = _server_module()
+    started, release = {}, {}
+
+    def step(job):
+        started[job.id].set()
+        assert release[job.id].wait(5)
+        return {}
+    for k in list(srv.KINDS):
+        monkeypatch.setitem(srv.KINDS, k, step)
+    threading.Thread(target=srv.worker, daemon=True).start()
+
+    def submit(kind, **params):
+        job = srv.Job(kind, params)
+        started[job.id], release[job.id] = threading.Event(), threading.Event()
+        srv.JOBS[job.id] = job
+        with srv.LOCK:
+            srv.QUEUE.append(job)
+            srv.LOCK.notify()
+        return job
+    return srv, submit, started, release
+
+
+def test_the_server_runs_a_denoise_and_a_grain_side_by_side_only_when_both_ask(monkeypatch):
+    srv, submit, started, release = _scheduler(monkeypatch)
+    dn = submit("denoise", pair=True)
+    assert started[dn.id].wait(5)
+    an = submit("analyse", pair=True)                    # never paired: it waits for the card to itself
+    dn2 = submit("denoise", pair=True)                   # never two of a kind
+    gr = submit("grain", pair=True)
+    assert started[gr.id].wait(5)                        # beside the denoise, past the two that may not
+    assert not started[an.id].is_set() and not started[dn2.id].is_set()
+    assert "runs beside denoise job" in gr.tail(5)[-1]
+    release[dn.id].set()
+    assert started[dn2.id].wait(5)                       # the next denoise pairs with the grain step still running
+    time.sleep(0.2)
+    assert not started[an.id].is_set()                   # the analysis waits for the card to itself
+    release[gr.id].set()
+    time.sleep(0.2)
+    assert not started[an.id].is_set()
+    release[dn2.id].set()
+    assert started[an.id].wait(5)
+    release[an.id].set()
+
+
+@pytest.mark.parametrize("first, second", [({"pair": True}, {}), ({}, {"pair": True}), ({"pair": "yes"}, {"pair": True})])
+def test_the_server_pairs_only_two_jobs_that_both_asked(monkeypatch, first, second):
+    srv, submit, started, release = _scheduler(monkeypatch)
+    dn = submit("denoise", **first)
+    assert started[dn.id].wait(5)
+    gr = submit("grain", **second)
+    time.sleep(0.3)
+    assert not started[gr.id].is_set()
+    release[dn.id].set()
+    assert started[gr.id].wait(5)
+    release[gr.id].set()
+
+
+def test_a_job_cancelled_while_queued_never_starts(monkeypatch):
+    srv, submit, started, release = _scheduler(monkeypatch)
+    dn = submit("denoise")
+    assert started[dn.id].wait(5)
+    gr = submit("grain")
+    gr.cancelled, gr.state = True, "cancelled"
+    after = submit("analyse")
+    release[dn.id].set()
+    assert started[after.id].wait(5)
+    assert not started[gr.id].is_set() and gr.state == "cancelled"
+    release[after.id].set()
+
+
+class _PairedGrainFails(FakeService):
+    """A grain step that fails beside the denoise (the card's memory, say) and works on its own."""
+    def _result(self, job):
+        if job["kind"] == "grain" and job.get("pair"):
+            return {"state": "failed", "error": "XPU out of memory", "log": ["oom"]}
+        return super()._result(job)
+
+
+def test_a_grain_step_that_fails_beside_the_denoise_runs_again_on_its_own(settings, holey_source, av1_output):
+    s = _PairedGrainFails()
+    try:
+        settings.workers.grain_parallel = True
+        ctx = grain.GrainContext(grain.GrainService(s.url, 60), holey_source, {})
+        grain.finish(settings, ctx, av1_output, [24, 24], settings.dirs.work)
+        assert [(c["kind"], c.get("pair")) for c in s.calls] == [("grain", True), ("grain", None)]
+        settings.workers.grain_parallel = False                 # off: asked once, alone, and a failure is final
+        s.calls.clear()
+        s.fail = {"grain"}
+        with pytest.raises(grain.GrainError, match="grain failed"):
+            grain.finish(settings, ctx, av1_output, [24, 24], settings.dirs.work)
+        assert [(c["kind"], c.get("pair")) for c in s.calls] == [("grain", None)]
+    finally:
+        s.close()
 
 
 def test_finish_refuses_shots_that_do_not_cover_the_output(settings, service, holey_source, av1_output):

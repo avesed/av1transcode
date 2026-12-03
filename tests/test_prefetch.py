@@ -418,7 +418,7 @@ def test_the_queue_page_sees_the_prefetch_while_it_runs_and_until_its_job_starts
         pf = prefetch.Prefetcher(settings, store)
         settings.workers.concurrency, settings.workers.prefetch_next = 1, True
         settings.workers.prefetch_denoise = True
-        assert pf.status() == {"enabled": True, "denoise": True, "current": None}
+        assert pf.status() == {"enabled": True, "denoise": True, "grain_parallel": False, "current": None}
 
         assert pf.kick(ja)
         assert inside.wait(5)

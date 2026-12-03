@@ -256,6 +256,7 @@ main{
 .bar__pulse[data-state="run"]{ color: var(--signal); }
 .bar__pulse[data-state="idle"]{ color: var(--dim); }
 .bar__pulse[data-state="down"]{ color: var(--fail); }
+.bar__pulse[data-state="paused"]{ color: var(--type); }
 .bar__nav{ flex: none; margin-left: auto; display: flex; align-items: stretch; gap: var(--s4); }
 .bar__nav a{
   display: inline-flex; align-items: center;

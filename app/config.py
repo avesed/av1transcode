@@ -44,6 +44,11 @@ class Workers(BaseModel):
     # 4K episode) and the scene detection on its result. Off until it has been watched on production: it shares the
     # card with the running job's encode phase and puts that job's grain synthesis behind it
     prefetch_denoise: bool = False
+    # Let the grain service run the next job's denoise ahead and the running job's grain synthesis at once (each
+    # asks with "pair": true, grain/server.py) instead of the synthesis waiting for the denoise - ~25 min per 4K
+    # episode with the CPU idle (12-02). Both on the B580 (denoise ~5.2 GB of its 12). A grain step that fails
+    # beside the denoise runs again on its own (app/grain.py finish)
+    grain_parallel: bool = False
 
 
 class Watcher(BaseModel):
@@ -1103,6 +1108,8 @@ def load_settings(config_path: Optional[Path] = None) -> Settings:
         settings.workers.prefetch_next = user_workers["prefetch_next"]
     if isinstance(user_workers.get("prefetch_denoise"), bool):
         settings.workers.prefetch_denoise = user_workers["prefetch_denoise"]
+    if isinstance(user_workers.get("grain_parallel"), bool):
+        settings.workers.grain_parallel = user_workers["grain_parallel"]
     if "delete_source" in usettings and isinstance(usettings["delete_source"], bool):
         settings.transcode.delete_source = usettings["delete_source"]
     if "carry_subtitles" in usettings and isinstance(usettings["carry_subtitles"], bool):

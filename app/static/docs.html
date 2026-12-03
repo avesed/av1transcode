@@ -222,6 +222,7 @@
 <p><code>prefetch_next</code>（提前准备下一集，默认开）：只有 1 个并行任务时生效。当前集进入编码阶段（CPU 跑满、显卡空着）后，后台替队列里的下一集先做 RPU 提取、grain_auto 的噪点分析和切镜头，结果放在工作目录的 <code>prefetch/</code> 里，下一集开始时直接取用；没对上（源文件变了、设置变了、显卡状态不同导致切镜头命令不同）就照常自己再做一遍。要降噪的集不提前切镜头：它的镜头是在降噪后的中间文件上切的。4K 每集约省 10–16 分钟。</p>
 <p><code>prefetch_denoise</code>（下一集也提前降噪，默认关）：在上面的基础上，grain_auto 判定要降噪（或预设强制降噪）的下一集，也在当前集编码时提前降噪，降噪完再在降噪结果上切镜头。降噪主要吃显卡（4K 一集约 85–90 分钟），编码阶段显卡正好空着，开降噪的 4K 集每集约省 1 小时。代价：降噪要约 5 个核，当前集的编码阶段慢约 10%；grain 服务一次只跑一个任务，当前集最后的颗粒合成要排在下一集的降噪后面（当前集晚出片，下一集开始时降噪已经做完，整体还是省）；工作盘空闲不足 50 GB 时不提前降噪。下一集开始时如果提前降噪还没做完，任务会显示「降噪中」并等它做完，不会重做。</p>
 <p>在队列页上看：正在跑的作业下面有一行「下一集 …」，写着提前准备做到哪一步（降噪带百分比）、已经做完哪些（RPU、噪点分析的结论、降噪帧数和用时、分镜）；排队第一位的作业在进度栏显示「提前降噪 xx%」或「已提前准备」。当前集的颗粒合成排在下一集的提前降噪后面时，也会写出来，免得看着「合成 0%」以为卡住了。做好的结果在重启（比如部署）后还在，下一集照样取用；没取用的 12 小时后清掉。</p>
+<p><code>grain_parallel</code>（降噪和颗粒合成同时跑，默认关）：grain 服务一次只跑一个任务，所以下一集的提前降噪还没做完时，当前集最后的颗粒合成要排在它后面（4K 约 25 分钟，CPU 基本闲着）。开了以后，这两件可以同时在显卡上跑（降噪约占 B580 12 GB 显存里的 5.2 GB）；最多两件、不会两件同类，其他任务照旧一个一个来。合成在同时跑时失败，会单独再跑一次。</p>
 <p>各取值对资源占用的影响：<code>concurrency × av1an_workers</code> 约等于 av1an 引擎峰值同时运行的编码进程数。减小并发数即时生效：已排队的任务不受影响，当前任务完成后对应的 worker 会自动退出。</p>
 <p>已知问题：同一次运行里减小过并发数、再调大时，新开的 worker 会立刻退出，设置页的「运行中的 worker」停在减小后的数目，日志却照样写 <code>Grew worker pool to N</code>。绕过办法：先按「运行中的 worker」当前的数目保存一次，再保存想要的值；或者等队列空了重启（新值已经存盘）。</p>
 </section>
@@ -1068,7 +1069,7 @@
 <div class="def" id="c-dirs-presets_file">
   <h3 class="def__name"><code>presets_file / settings_file</code></h3>
   <p class="def__dflt">配置段 <code>dirs</code> · 默认 <code>data/presets.json</code> / <code>data/settings.json</code>（随附 config.yaml：<code>/data/presets.json</code> / <code>/data/settings.json</code>）</p>
-  <div class="def__body"><p>网页端保存的预设 / 设置的持久化文件。<code>settings_file</code> 里存并行数（<code>concurrency</code>、<code>av1an_workers</code>、<code>prefetch_next</code>、<code>prefetch_denoise</code>）、<code>delete_source</code>、<code>carry_subtitles</code>、与 config.yaml 不同的优化器参数和 <code>vulkan_device</code>；启动时这些值盖在 config.yaml 和环境变量之上。</p></div>
+  <div class="def__body"><p>网页端保存的预设 / 设置的持久化文件。<code>settings_file</code> 里存并行数（<code>concurrency</code>、<code>av1an_workers</code>、<code>prefetch_next</code>、<code>prefetch_denoise</code>、<code>grain_parallel</code>）、<code>delete_source</code>、<code>carry_subtitles</code>、与 config.yaml 不同的优化器参数和 <code>vulkan_device</code>；启动时这些值盖在 config.yaml 和环境变量之上。</p></div>
 </div>
 <div class="def" id="c-workers-concurrency">
   <h3 class="def__name"><code>concurrency</code></h3>
@@ -1092,6 +1093,12 @@
   <h3 class="def__name"><code>prefetch_denoise</code></h3>
   <p class="def__dflt">配置段 <code>workers</code> · 默认 <code>false</code></p>
   <div class="def__body"><p>要降噪的下一集也在当前集编码时提前降噪，再在降噪结果上切镜头（见上面「并行处理」）。要 <code>prefetch_next</code> 开着、<code>concurrency</code> 为 1、工作盘空闲至少 50 GB。</p>
+    <p class="def__foot"><a class="def__link" href="/static/settings.html#sec-workers">去设置页 ›</a></p></div>
+</div>
+<div class="def" id="c-workers-grain_parallel">
+  <h3 class="def__name"><code>grain_parallel</code></h3>
+  <p class="def__dflt">配置段 <code>workers</code> · 默认 <code>false</code></p>
+  <div class="def__body"><p>让 grain 服务同时跑下一集的提前降噪和当前集的颗粒合成（见上面「并行处理」）。关着时合成要等降噪做完；其他任务（噪点分析、当前集自己的降噪）始终单独跑。同时跑时合成失败，会单独再跑一次，不会让整集失败重来。</p>
     <p class="def__foot"><a class="def__link" href="/static/settings.html#sec-workers">去设置页 ›</a></p></div>
 </div>
 <div class="def" id="c-workers-max_retries">
@@ -1352,6 +1359,12 @@ python3 -m app.cli status / cancel [job_id] / check</pre>
   <p class="def__dflt">方法 <code>POST</code> · 需密钥</p>
   <div class="def__body"><p>把所有排队中和分析中的作业标成已取消，返回 <code>{"cancelled": 数量}</code>。转码中的作业不受影响，要停它用上面的单个取消。队列页的「取消全部排队」就是它。</p>
     <p>阶段记为已取消并写入结束时间。分析中的那几个，worker 分析完会发现并停下，不会开始转码。</p></div>
+</div>
+<div class="def" id="api-pause">
+  <h3 class="def__name"><code>/api/queue/pause</code> · <code>/api/queue/resume</code></h3>
+  <p class="def__dflt">方法 <code>POST</code> · 需密钥</p>
+  <div class="def__body"><p>暂停 / 继续队列。暂停后不再开始新作业，正在转码的照常跑完；排队的作业保持原样和原顺序，不用取消再重提。下一集的提前准备照样在当前集编码时进行。暂停返回 <code>{"paused": {"since": 时间戳, "by": "web"}}</code>，已经暂停时原样返回第一次暂停的时间；继续返回 <code>{"paused": null}</code>。<code>/api/status</code> 的 <code>paused</code> 是同一个值。队列页的「暂停队列 / 继续队列」就是它。</p>
+    <p>暂停状态存在 <code>settings_file</code> 旁边的 <code>paused.json</code> 里，所以重启（比如部署）后仍然暂停，要手动继续。命令行 <code>python -m app.cli pause</code> / <code>resume</code> 改的是同一个文件，正在运行的服务两秒内就会看到。</p></div>
 </div>
 <div class="def" id="api-prune">
   <h3 class="def__name"><code>/api/jobs/prune</code></h3>

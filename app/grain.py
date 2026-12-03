@@ -491,9 +491,15 @@ def _denoise_key(source: Path, params: dict) -> Optional[str]:
     return prefetch.key(source, "grain_denoise", params)
 
 
+def _pair(settings: Settings) -> dict:
+    """What a denoise ahead and a grain synthesis add to their request so the service runs them side by side
+    (workers.grain_parallel, grain/server.py): {} when that is off."""
+    return {"pair": True} if getattr(settings.workers, "grain_parallel", False) else {}
+
+
 def _denoised_base(settings: Settings, stem: str, svc: "GrainService", encode_input: Path, work_dir: Path,
                    dovi: dict, prog: Optional[Callable[[float], None]], cancel_flag: Optional[Callable[[], bool]],
-                   tmp_files: List[Path]) -> Tuple[Path, int, Optional[str], bool]:
+                   tmp_files: List[Path], extra: Optional[dict] = None) -> Tuple[Path, int, Optional[str], bool]:
     """Denoise encode_input on the service and give the result the source's own frame timestamps, frame rate and
     HDR10 metadata: what the engine reads. -> (base, frames, model, HDR10 carried over). Raises GrainError, and
     leaves nothing behind then; tmp_files gets the working files (and the base, unless keep_intermediate)."""
@@ -503,8 +509,8 @@ def _denoised_base(settings: Settings, stem: str, svc: "GrainService", encode_in
     ts = work_dir / f"{stem}.grain_ts_{ns}.txt"
     tmp_files += [dn, ts] + ([] if settings.transcode.grain.keep_intermediate else [base])
     try:
-        r = svc.run("denoise", {"source": str(encode_input), "out": str(dn), **_denoise_params(settings, dovi)}, prog,
-                    cancel_flag)
+        r = svc.run("denoise", {"source": str(encode_input), "out": str(dn), **_denoise_params(settings, dovi),
+                                **(extra or {})}, prog, cancel_flag)
         if not _dovi_confirmed(r, dovi):
             raise GrainError("the service denoised without applying the Dolby Vision RPU")
         n_ts = _write_timestamps(settings, encode_input, ts)
@@ -538,7 +544,7 @@ def denoise_ahead(settings: Settings, p5: bool, source: Path, log_path: Optional
     t0 = time.monotonic()
     try:
         base, n, model, hdr = _denoised_base(settings, Path(source).stem, svc, Path(source), settings.dirs.work, dovi,
-                                             progress_cb, cancel_flag, [])
+                                             progress_cb, cancel_flag, [], _pair(settings))
     except GrainError as e:
         logger.info("prefetch: {} not denoised ahead: {}", Path(source).name, e)
         return None
@@ -573,10 +579,20 @@ def finish(settings: Settings, ctx: GrainContext, output: Path, shots: Sequence[
         _run([settings.tool_path("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", str(output), "-map", "0:v:0",
               "-c", "copy", "-f", "ivf", str(vid)], "ffmpeg ivf")
         rate = _rate(settings, output)
-        res = ctx.service.run("grain", {"source": str(ctx.source), "video": str(vid), "shots": list(shots),
-                                        "fps": rate or "24000/1001", "out": str(out_ivf), "work": str(gwork),
-                                        "strength": ctx.strength, **(ctx.dovi or {})},
-                              (lambda p: progress_cb(round(p * 100, 1), None)) if progress_cb else None, cancel_flag)
+        params = {"source": str(ctx.source), "video": str(vid), "shots": list(shots), "fps": rate or "24000/1001",
+                  "out": str(out_ivf), "work": str(gwork), "strength": ctx.strength, **(ctx.dovi or {})}
+        prog = (lambda p: progress_cb(round(p * 100, 1), None)) if progress_cb else None
+        pair = _pair(settings)
+        try:
+            res = ctx.service.run("grain", {**params, **pair}, prog, cancel_flag)
+        except GrainError as e:
+            # beside the next job's denoise (workers.grain_parallel): once more on its own before the job - hours
+            # of encode - is failed for it
+            if not pair or (cancel_flag is not None and cancel_flag()):
+                raise
+            ctx.service.log.say("WARNING", "grain_auto: the grain step failed with grain_parallel on ({}); it runs "
+                                "again on its own", e)
+            res = ctx.service.run("grain", params, prog, cancel_flag)
         if not _dovi_confirmed(res, ctx.dovi or {}):
             raise GrainError("the service measured the grain without applying the Dolby Vision RPU")
         if _frames(settings, out_ivf) != n_out:

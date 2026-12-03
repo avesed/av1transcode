@@ -246,6 +246,14 @@
           </select></div>
           <p class="field__help">要降噪的下一集，在当前集编码时就提前降噪并切镜头。开降噪的 4K 集每集约省 1 小时；代价是当前集编码阶段少约 5 个核（慢约 10%），颗粒合成排在下一集的降噪后面。需要「提前准备下一集」开着、工作盘有 50 GB 空闲。</p>
         </div>
+        <div class="field" id="f-grain_parallel">
+          <label class="field__label" for="w-grain_parallel">降噪和颗粒合成同时跑 <code class="field__key">grain_parallel</code></label>
+          <div class="field__ctl"><select id="w-grain_parallel">
+            <option value="false">关</option>
+            <option value="true">开</option>
+          </select></div>
+          <p class="field__help">grain 服务默认一次只跑一个任务：下一集的提前降噪没做完时，当前集的颗粒合成要等它（4K 约 25 分钟，期间 CPU 闲着）。开了以后这两件同时在显卡上跑，其他任务照旧排队。合成要是同时跑时失败，会单独再跑一次。还在试，看复位和速度。</p>
+        </div>
       </div>
       <div class="btnrow">
         <button type="submit" class="btn">保存并行设置</button>
