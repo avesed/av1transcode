@@ -1563,11 +1563,141 @@ def test_p5_shard_falls_back_to_workdir_when_cache_is_small(settings, info, plan
                                                             monkeypatch):
     enc = _p5_encoder(settings, info, plan, tmp_path, tmp_path / "shm")
     (tmp_path / "shm").mkdir()
-    assert enc._shard_dir(120) == tmp_path / "shm"
+    assert enc._shard_dest(0, 120).parent == tmp_path / "shm"
+    enc._shard_claims.clear()
     # a shot far too big for the tmpfs goes to the work dir instead
     monkeypatch.setattr(opt.os, "statvfs",
                         lambda p: types.SimpleNamespace(f_bavail=1, f_frsize=4096))
-    assert enc._shard_dir(120) == enc.tempdir
+    assert enc._shard_dest(1, 120).parent == enc.tempdir
+    assert not enc._shard_claims                # and claims nothing in the cache
+
+
+def _statvfs_free(nbytes):
+    return lambda p: types.SimpleNamespace(f_bavail=nbytes // 4096, f_frsize=4096)
+
+
+def test_p5_shards_started_together_claim_their_space(settings, info, plan, tmp_path,
+                                                      monkeypatch):
+    """The probe pool starts 8-12 shots at once and each shard is empty when
+    the next is placed: by free space alone every one of them saw the whole
+    tmpfs, and For All Mankind S03E06 failed three times on ENOSPC (first
+    eight windows 2.13GiB, /dev/shm 2GiB). A shard still being written holds
+    its estimate against the next placement."""
+    cache = tmp_path / "shm"
+    cache.mkdir()
+    enc = _p5_encoder(settings, info, plan, tmp_path, cache)
+    need = enc._shard_bytes(120)
+    total = int(need * 2.5)
+
+    def statvfs(path):                  # a tmpfs of `total` bytes holding what is in it
+        used = sum(f.stat().st_size for f in cache.iterdir())
+        return types.SimpleNamespace(f_bavail=(total - used) // 4096, f_frsize=4096)
+
+    monkeypatch.setattr(opt.os, "statvfs", statvfs)
+    first = enc._shard_dest(0, 120)
+    assert first.parent == cache
+    # the tmpfs is still all free, but the first shard has it spoken for
+    assert enc._shard_dest(1, 120).parent == enc.tempdir
+    # what the first has written counts once: in the free space, not its claim
+    first.write_bytes(b"x" * (need // 2))
+    assert enc._shard_claims_left() == need - need // 2
+    assert enc._shard_dest(2, 120).parent == enc.tempdir
+    # written and released, its space comes back
+    with enc._shard_lock:
+        enc._shard_claims.pop(0)
+    first.unlink()
+    assert enc._shard_dest(3, 120).parent == cache
+
+
+def test_p5_shard_estimate_counts_the_frames_it_holds(settings, info, plan, tmp_path,
+                                                      monkeypatch):
+    """At probing_rate 2 the probe-side fps= keeps one frame in two, so a
+    240-frame window is a 120-frame shard - claimed as such, at the 0.42MiB
+    per megapixel per frame measured on For All Mankind S03 or more."""
+    settings.transcode.optimizer.probing_rate = 2
+    cache = tmp_path / "shm"
+    cache.mkdir()
+    enc = _p5_encoder(settings, info, plan, tmp_path, cache)
+    assert enc._shard_bytes(1) >= 3840 * 1920 / 1e6 * 0.42 * 1024 * 1024
+    seen = {}
+
+    def fake_dest(idx, frames):
+        seen[idx] = frames
+        return cache / f"s{idx}.mkv"
+
+    enc._shard_dest = fake_dest
+    enc._make_shard = lambda idx, w0, w1, vf, dest: dest.write_bytes(b"shard")
+    enc._acquire_shard(0, 0, 240, [])
+    enc._acquire_shard(1, 0, 91, [])
+    assert seen == {0: 120, 1: 46}
+
+
+def _p5_probe_run(cmds, fail_into=None, error="No space left on device"):
+    """fake _run for a P5 probe: shards whose output sits in `fail_into` fail
+    the way ffmpeg does when the device fills up, leaving a partial file."""
+    def fake_run(self, args, timeout=None):
+        args = [str(a) for a in args]
+        cmds.append(args)
+        if "ffv1" in args:
+            if fail_into is not None and args[-1].startswith(str(fail_into)):
+                Path(args[-1]).write_bytes(b"partial")
+                err = opt.TranscodeError(f"/usr/local/bin/ffmpeg failed (rc=228):\n{error}")
+                err.output = f"Error submitting a packet to the muxer: {error}"
+                raise err
+            _write_out(args, b"shard")
+        elif any("libvmaf=" in a for a in args):
+            _write_score(args, 92.0)
+        elif "-f" in args and args[args.index("-f") + 1] == "ivf":
+            _write_out(args, b"ivf")
+        return ""
+    return fake_run
+
+
+def test_p5_shard_rebuilt_in_workdir_when_the_cache_fills(settings, info, plan, tmp_path):
+    """A full tmpfs is no reason to fail a job - three retries of S03E06 all
+    died on it. The shard is built again in the work dir and the probes read
+    that one."""
+    cache = tmp_path / "shm"
+    cache.mkdir()
+    enc = _p5_encoder(settings, info, plan, tmp_path, cache)
+    cmds = []
+    enc._run = _p5_probe_run(cmds, fail_into=cache).__get__(enc)
+    enc._probe_shot(0, 0, 90, [32], lp=4)
+
+    shards = [c for c in cmds if "ffv1" in c]
+    assert len(shards) == 2
+    assert shards[0][-1].startswith(str(cache))
+    assert shards[1][-1].startswith(str(enc.tempdir))
+    assert not list(cache.iterdir()), "the partial shard stayed in the tmpfs"
+    encode = [c for c in cmds if "libsvtav1" in c][0]
+    assert shards[1][-1] in encode
+    assert not enc._shard_claims
+
+
+def test_p5_shard_failure_other_than_space_still_fails(settings, info, plan, tmp_path):
+    cache = tmp_path / "shm"
+    cache.mkdir()
+    enc = _p5_encoder(settings, info, plan, tmp_path, cache)
+    cmds = []
+    enc._run = _p5_probe_run(cmds, fail_into=cache, error="Invalid data found").__get__(enc)
+    with pytest.raises(opt.TranscodeError, match="DV shard for shot 0"):
+        enc._acquire_shard(0, 0, 90, [])
+    assert len([c for c in cmds if "ffv1" in c]) == 1     # not retried elsewhere
+    assert not enc._shard_claims
+
+
+def test_p5_shard_out_of_space_in_the_workdir_fails(settings, info, plan, tmp_path,
+                                                     monkeypatch):
+    """The work dir is the last resort: no third place to try."""
+    cache = tmp_path / "shm"
+    cache.mkdir()
+    enc = _p5_encoder(settings, info, plan, tmp_path, cache)
+    monkeypatch.setattr(opt.os, "statvfs", _statvfs_free(4096))
+    cmds = []
+    enc._run = _p5_probe_run(cmds, fail_into=enc.tempdir).__get__(enc)
+    with pytest.raises(opt.TranscodeError, match="No space left"):
+        enc._acquire_shard(0, 0, 90, [])
+    assert len([c for c in cmds if "ffv1" in c]) == 1
 
 
 def test_p5_final_encode_applies_rpu_inline(settings, info, plan, tmp_path):
@@ -8184,6 +8314,6 @@ def test_an_unusable_gpu_sends_every_entry_point_to_the_cpu(settings, info, plan
     assert enc._hwdec_args() == []
     assert enc._probe_mode() == "svt"
     assert enc._sycl_device() == -1
-    with pytest.raises(TranscodeError, match="GPU not usable"):
+    with pytest.raises(opt.TranscodeError, match="GPU not usable"):
         with enc._gpu_slot("probe encode q=30", 100.0):
             pass

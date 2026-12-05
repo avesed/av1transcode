@@ -173,6 +173,16 @@ def _unlink(path: Path) -> None:
         pass
 
 
+def _out_of_space(e: Optional[BaseException]) -> bool:
+    """Whether a failed command ran its output device out of space - in its
+    message, its captured output, or those of the error it was raised from."""
+    while e is not None:
+        if "No space left on device" in f"{getattr(e, 'output', None) or ''}{e}":
+            return True
+        e = e.__cause__
+    return False
+
+
 def bracket_for(samples: List[Tuple[int, float]], target: float) -> Optional[Tuple[int, int]]:
     """The two adjacent probed CRFs the target score falls between.
 
@@ -1012,6 +1022,10 @@ class ShotEncoder:
         # shots whose shard one task holds across its card and SVT probes
         # (see _hold_shard): acquiring returns it, releasing leaves it
         self._held_shards: set[int] = set()
+        # shards being written into the tmpfs cache: shot -> (file, bytes
+        # estimated for it), so the next placement counts what they are still
+        # going to write (see _shard_dest)
+        self._shard_claims: Dict[int, Tuple[Path, int]] = {}
         self._shard_lock = threading.Lock()
         # A P5 source has no HDR10 SEI for ffmpeg to hand libsvtav1, so the
         # static metadata the transcode read from its RPU is said explicitly
@@ -2449,33 +2463,62 @@ class ShotEncoder:
 
     # ---------- Dolby Vision Profile 5 shards ----------
     def _shard_bytes(self, frames: int) -> int:
-        """Rough size of a lossless FFV1 shard, for the tmpfs fit check.
+        """Rough size of a lossless FFV1 shard holding `frames` frames, for the
+        tmpfs fit check.
 
-        Measured 1.4-1.8MB per 4K 10-bit frame on real content; 0.35MB per
-        megapixel per frame stays comfortably above that.
+        Measured 1.4-1.8MB per 4K 10-bit frame on the first P5 content, but
+        3.06-3.1MiB per 3840x1920 frame on For All Mankind S03 after the RPU
+        is applied - 0.42MiB per megapixel, more than the 0.35 this used to
+        assume. 0.5 keeps above both.
         """
-        return int(frames * self._megapixels() * 0.35 * 1024 * 1024)
+        return int(frames * self._megapixels() * 0.5 * 1024 * 1024)
 
-    def _shard_dir(self, frames: int) -> Path:
-        """Where to put a shard of `frames` frames.
+    def _shard_claims_left(self) -> int:
+        """Bytes the shards still being written into the cache are yet to
+        write: each one's estimate less what is on disk already. Called with
+        _shard_lock held."""
+        left = 0
+        for dest, need in self._shard_claims.values():
+            try:
+                have = dest.stat().st_size
+            except OSError:
+                have = 0
+            left += max(0, need - have)
+        return left
+
+    def _shard_dest(self, idx: int, frames: int) -> Path:
+        """Where to put shot idx's shard of `frames` frames.
 
         Preference is tmpfs (p5_cache_dir), which keeps the DV path off disk
         completely: the alternative is a whole-file intermediate that runs to
         ~100GB at 4K for a 45-minute episode, and gets re-read 11 times per
         shot. Falls back to the work dir when the shard would not comfortably
-        fit - free space is checked live, so concurrent shards are accounted
-        for without a separate budget knob.
+        fit.
+
+        Free space alone is not enough to decide that. The probe pool starts
+        8-12 shots at once, each shard is empty when the next one is placed,
+        and every one of them saw the whole tmpfs free: For All Mankind
+        S03E06's first eight windows came to 2.13GiB against a 2GiB /dev/shm,
+        and the job failed three times over on ENOSPC. So a shard placed in
+        the cache claims its estimate until it is written (see _acquire_shard),
+        and a placement counts what the claims are still to write.
         """
+        name = f"dv_{id(self):x}_{idx:05d}.mkv"
         cache = self.settings.transcode.dovi.p5_cache_dir
         if cache:
-            try:
-                st = os.statvfs(cache)
-                free = st.f_bavail * st.f_frsize
-                if self._shard_bytes(frames) * 2 < free:
-                    return Path(cache)
-            except OSError:
-                pass
-        return self.tempdir
+            need = self._shard_bytes(frames)
+            with self._shard_lock:      # one placement at a time, each seeing the others' claims
+                try:
+                    st = os.statvfs(cache)
+                except OSError:
+                    st = None
+                if st is not None:
+                    free = st.f_bavail * st.f_frsize
+                    if need * 2 + self._shard_claims_left() < free:
+                        dest = Path(cache) / name
+                        self._shard_claims[idx] = (dest, need)
+                        return dest
+        return self.tempdir / name
 
     def _lead_of(self, path: Path) -> float:
         """Seconds `path`'s video stream starts after its container does.
@@ -2752,10 +2795,34 @@ class ShotEncoder:
             held = self._shards.get(idx) if idx in self._held_shards else None
         if held is not None:
             return held
-        dest = self._shard_dir(w1 - w0) / f"dv_{id(self):x}_{idx:05d}.mkv"
+        # what the shard holds: the probe-side fps= keeps one frame in `rate`
+        rate = self._probing_rate()
+        dest = self._shard_dest(idx, -(-(w1 - w0) // rate))
         with self._shard_lock:
             self._shards[idx] = dest
-        self._make_shard(idx, w0, w1, vf, dest)
+        try:
+            try:
+                self._make_shard(idx, w0, w1, vf, dest)
+            except TranscodeError as e:
+                if dest.parent == self.tempdir or not _out_of_space(e):
+                    raise
+                # The cache filled up under it all the same: a shard larger
+                # than its estimate, or something other than this job writing
+                # there. Not worth failing the job for - the work dir is
+                # slower, nothing more.
+                logger.warning(
+                    f"optimizer: {dest.parent} ran out of space for the shard of "
+                    f"shot {idx}; building it in the work dir instead")
+                self._log(f"shard {idx}: {dest.parent} full, rebuilding in {self.tempdir}")
+                _unlink(dest)
+                with self._shard_lock:
+                    self._shard_claims.pop(idx, None)
+                    dest = self.tempdir / dest.name
+                    self._shards[idx] = dest
+                self._make_shard(idx, w0, w1, vf, dest)
+        finally:
+            with self._shard_lock:
+                self._shard_claims.pop(idx, None)
         return dest
 
     @contextlib.contextmanager
@@ -2794,6 +2861,7 @@ class ShotEncoder:
         with self._shard_lock:
             shards = list(self._shards.values())
             self._shards.clear()
+            self._shard_claims.clear()
         for dest in shards:
             _unlink(dest)
 
