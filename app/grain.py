@@ -141,6 +141,13 @@ class GrainService:
     # has called unusable this long is cancelled and run again once the GPU is back; before each step the job waits
     # for a usable GPU (owner 2026-10-16: grain_auto jobs wait, they do not go on without the denoiser).
     GPU_DOWN_S = 300.0
+    # A step a GT reset of the card ran through, whether it finished or failed, runs again (b580 session
+    # 2026-12-05): a reset can hand the media engines' decode back wrong frames with rc=0, and a denoised base is
+    # baked into the encode - its probes score against that same base, so nothing after would notice. A denoise
+    # killed by one used to end the job's grain_auto as "encoded as it is". At most this many times; then a
+    # finished step is kept with a warning, a failed one fails as before. Rare by history: no denoise overlapped
+    # one of the 12-04/05 resets, which come in the probe phases.
+    RESET_REDOS = 2
 
     def __init__(self, url: str, timeout_s: float, unreachable_s: Optional[float] = None,
                  log_path: Optional[Path] = None):
@@ -169,7 +176,8 @@ class GrainService:
     def run(self, kind: str, params: dict, progress_cb: Optional[Callable[[float], None]] = None,
             cancel_flag: Optional[Callable[[], bool]] = None, poll: float = 2.0) -> dict:
         """Submit a job and wait for it, once the GPU is usable; a step whose GPU goes down under it is run again
-        when it is back (see GPU_DOWN_S)."""
+        when it is back (see GPU_DOWN_S), and so is one a GT reset ran through (see RESET_REDOS)."""
+        redos = 0
         while True:
             t0 = time.monotonic()
             try:
@@ -178,11 +186,38 @@ class GrainService:
                 raise GrainError(f"{kind}: cancelled") from e
             if time.monotonic() - t0 > 60:
                 self.log.write([f"[grain {kind}] waited {(time.monotonic() - t0) / 60:.0f} min for a usable GPU"])
+            started = time.time()
             try:
-                return self._run_once(kind, params, progress_cb, cancel_flag, poll)
+                res = self._run_once(kind, params, progress_cb, cancel_flag, poll)
             except _GpuWentDown as e:
                 self.log.say("WARNING", "grain_auto: the GPU is not usable ({}); the {} step is cancelled and runs "
                              "again once it is", e, kind)
+                continue
+            except GrainError:
+                if cancel_flag is not None and cancel_flag():
+                    raise
+                hit = gpuwatch.resets_between(started)
+                if not hit or redos >= self.RESET_REDOS:
+                    raise
+                redos += 1
+                self.log.say("WARNING", "grain_auto: the {} step failed after GPU reset(s) at {} ({:.0f} min into "
+                             "it); it runs again", kind, self._at(hit), (hit[0] - started) / 60)
+                continue
+            hit = gpuwatch.resets_between(started)
+            if not hit:
+                return res
+            if redos >= self.RESET_REDOS:
+                self.log.say("WARNING", "grain_auto: the {} step ran through GPU reset(s) at {} on every one of its "
+                             "{} tries; kept - check its output around {:.0f} min into the run", kind,
+                             self._at(hit), redos + 1, (hit[0] - started) / 60)
+                return res
+            redos += 1
+            self.log.say("WARNING", "grain_auto: the {} step ran through GPU reset(s) at {} ({:.0f} min into it); "
+                         "its output is not trusted, it runs again", kind, self._at(hit), (hit[0] - started) / 60)
+
+    @staticmethod
+    def _at(times: List[float]) -> str:
+        return ", ".join(gpuwatch.when(t) for t in times[:5]) + (" ..." if len(times) > 5 else "")
 
     def _run_once(self, kind: str, params: dict, progress_cb: Optional[Callable[[float], None]],
                   cancel_flag: Optional[Callable[[], bool]], poll: float) -> dict:

@@ -20,6 +20,15 @@ GPU 恢复".
 
 Usable again needs a test that STARTED after the last error and passed. After a wedge that means after the rebind.
 A child stuck in the kernel is abandoned, and a new one is started at most once every RESTART_EVERY_S.
+
+GT resets (owner 2026-12-05). A reset on this card leaves the work that was on it hanging: SYCL scorers that started
+before it never finish, and each one used to wait out its SYCL timeout (90-360 s) before the shot was scored again.
+So the child also publishes when each reset happened (`resets`, wall times taken from the kernel line itself), and
+the app kills the probe-phase commands on the card that started before one and runs them again at once (see
+reset_since and ShotEncoder._run). Killing a process that hangs on the card makes the driver reset its engine:
+"Engine reset ... Fault response: Unsuccessful -ENOENT", a second or so later. That is our kill, not a new fault, so
+the app notes every kill of a card process in a file beside the status file (note_kill_start/note_kill_done) and the
+child does not count those lines while a kill is under way or just over (own_kill).
   python3 -m app.gpuwatch --out FILE --node /dev/dri/renderD129 [--kernlog F] [--ffmpeg F --model CFG --sycl N]
 """
 from __future__ import annotations
@@ -33,6 +42,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from loguru import logger
@@ -66,6 +76,31 @@ _WEDGED = re.compile(r"wedged", re.I)
 _CARD_ERRORS = re.compile(r"Timedout job|job timed out|reset started|exec queue reset detected|CAT error|"
                           r"Fault response|G2H|-ETIME|\bBUG\b|Oops", re.I)
 _BOX_ERRORS = re.compile(r"rcu_preempt detected (expedited )?stalls")
+# lines that say the card is going through a GT reset (owner 2026-12-05). The bind job of 12-05 13:33:22 logged, in
+# 12 ms: "Check job timeout: ..., not started", "Timedout job: ... in no process", "reset queued", "reset started",
+# "reset done", then "Timedout job ... in ffmpeg-real [pid]" for the processes caught in it, and later "exec queue
+# reset detected" as those touched their dead queues. "reset started" is a reset each time; the others start one
+# only when no reset was seen shortly before them, so the lines that trail a reset do not move it later and take down
+# work that started after it: BURST_S, and for "exec queue reset detected" TRAIL_S - in kern.log 11-25..12-05 all 64
+# of those came 0.4-137 s (median 96 s) after a "reset started", none on its own.
+_RESET_START = re.compile(r"reset started", re.I)
+_RESET_SIGNS = re.compile(r"reset started|Timedout job|exec queue reset detected|\bnot started\b", re.I)
+_RESET_TRAIL = re.compile(r"exec queue reset detected", re.I)
+TRAIL_S = 300.0
+# what killing a process that hangs on the card makes the driver log, within ~25 ms of each other: "Engine reset:
+# engine_class=bcs, logical_mask: 0x1, guc_id=N, state=0x289", an empty "GT0:" line and "Fault response:
+# Unsuccessful -ENOENT" (12-05 13:37:00, 13:38:33, 13:39:14 - each right after the app killed a hung scorer)
+_OWN_KILL_ECHO = re.compile(r"Fault response: Unsuccessful -ENOENT|Engine reset: engine_class", re.I)
+# rsyslog's high-precision timestamp, which kern.log on the production host carries
+_LINE_TIME = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)(Z|[+-]\d\d:?\d\d)?")
+# one of our kills: from when it starts until it is over plus this, the echo lines above are ours. An end that never
+# came (the app died mid-kill) is taken as KILL_OPEN_S after the start.
+KILL_MARGIN_S = 3.0
+KILL_OPEN_S = 30.0
+KILLS_KEEP_S = 120.0
+# resets are kept this long, in the status file and in a file of their own beside it that a new child starts from: a
+# denoise runs ~105 min, and the grain service asks afterwards whether one fell inside it (resets_between)
+RESETS_KEEP_S = 86400.0
 
 
 def render_pdev(node: str) -> Optional[str]:
@@ -159,6 +194,90 @@ def classify(line: str, pdev: Optional[str]) -> Optional[str]:
     if _BOX_ERRORS.search(line):
         return "error"
     return None
+
+
+def line_time(line: str, now: float) -> float:
+    """When the kernel logged `line`: its own timestamp when it has one (never later than now), else now - the
+    child reads the log once a second, and a reset's time decides which commands it hit."""
+    m = _LINE_TIME.match(line)
+    if not m:
+        return now
+    stamp, zone = m.group(1), m.group(2) or ""
+    if zone == "Z":
+        zone = "+00:00"
+    elif zone and ":" not in zone:
+        zone = f"{zone[:3]}:{zone[3:]}"
+    try:
+        t = datetime.fromisoformat(stamp + zone).timestamp()
+    except ValueError:
+        return now
+    return min(t, now)
+
+
+def own_kill(t: float, kills: List[List[Optional[float]]], now: float) -> bool:
+    """Whether a line logged at t falls in one of the app's kills of a card process: [start, end + KILL_MARGIN_S],
+    an open kill running to now (at most KILL_OPEN_S past its start)."""
+    for k in kills:
+        try:
+            start = float(k[0])
+            end = float(k[1]) if len(k) > 1 and k[1] is not None else min(now, start + KILL_OPEN_S)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if start - 0.5 <= t <= end + KILL_MARGIN_S:
+            return True
+    return False
+
+
+class Resets:
+    """When the card went through a GT reset, from the kernel lines (pure, for the tests)."""
+
+    def __init__(self, times: Optional[List[float]] = None, now: Optional[float] = None) -> None:
+        now = time.time() if now is None else now
+        self.times: List[float] = sorted(float(t) for t in (times or []) if now - float(t) <= RESETS_KEEP_S)
+
+    def line(self, line: str, pdev: Optional[str], t: float) -> bool:
+        """Note a reset if `line` says one started at t; True when it did."""
+        if not (pdev and pdev in line and "xe" in line and _RESET_SIGNS.search(line)):
+            return False
+        if not _RESET_START.search(line) and self.times:
+            trail = TRAIL_S if _RESET_TRAIL.search(line) else BURST_S
+            if t - self.times[-1] <= trail:
+                return False              # a line trailing a reset already noted
+        self.times.append(t)
+        self.times = [x for x in self.times if t - x <= RESETS_KEEP_S]
+        return True
+
+
+def read_resets(path: str) -> List[float]:
+    try:
+        with open(path) as fh:
+            got = json.load(fh).get("resets", [])
+        return [float(t) for t in got]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+
+def read_kills(path: str) -> List[List[Optional[float]]]:
+    try:
+        with open(path) as fh:
+            kills = json.load(fh).get("kills", [])
+    except (OSError, ValueError, AttributeError):
+        return []
+    return kills if isinstance(kills, list) else []
+
+
+def kernel_line(h: "Health", resets: Resets, line: str, pdev: Optional[str], now: float,
+                kills: List[List[Optional[float]]]) -> Optional[str]:
+    """One kernel log line through the watcher: "reset", "own-kill", the kind Health got, or None."""
+    t = line_time(line, now)
+    reset = resets.line(line, pdev, t)
+    kind = classify(line, pdev)
+    if kind == "error" and _OWN_KILL_ECHO.search(line) and own_kill(t, kills, now):
+        return "own-kill"
+    if kind:
+        h.kernel(kind, line, now)
+        return "reset" if reset else kind
+    return "reset" if reset else None
 
 
 class KernelLog:
@@ -315,6 +434,16 @@ def gpu_test(ffmpeg: str, node: str, model: Optional[str], sycl: int) -> Tuple[b
     return True, ""
 
 
+def resets_path(out: str) -> str:
+    """The reset history beside the status file `out` (see RESETS_KEEP_S)."""
+    return f"{out}.resets"
+
+
+def kills_path(out: str) -> str:
+    """The file the app notes its kills of card processes in, beside the status file `out`."""
+    return f"{out}.kills"
+
+
 def _write(path: str, status: Dict[str, Any]) -> None:
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w") as fh:
@@ -336,6 +465,10 @@ def child_main(argv: Optional[List[str]] = None) -> None:
     parent = os.getppid()
     klog = KernelLog(a.kernlog or None)
     h = Health(time.time())
+    resets_file = resets_path(a.out)
+    resets = Resets(read_resets(resets_file))           # a replaced child goes on from the last one's
+    kills_file = kills_path(a.out)
+    own = {"lines": 0, "last": ""}
     lock = threading.Lock()
     seq = 0
 
@@ -349,11 +482,19 @@ def child_main(argv: Optional[List[str]] = None) -> None:
         if os.getppid() != parent:
             return                                        # the app is gone; so is the reason to watch
         now = time.time()
-        for line in klog.lines():
-            kind = classify(line, pdev)
-            if kind:
-                with lock:
-                    h.kernel(kind, line, now)
+        lines = klog.lines()
+        kills = read_kills(kills_file) if lines else []
+        for line in lines:
+            with lock:
+                got = kernel_line(h, resets, line, pdev, now, kills)
+            if got == "own-kill":
+                own["lines"] += 1
+                own["last"] = line.strip()[-200:]
+            elif got == "reset":
+                try:
+                    _write(resets_file, {"resets": resets.times})
+                except OSError:
+                    pass
         with lock:
             if h.test_due(now, a.test_every):
                 h.test_started(now)
@@ -361,7 +502,9 @@ def child_main(argv: Optional[List[str]] = None) -> None:
             state, why = h.state(now)
             snap = {"last_error_at": h.last_error_at, "last_error": h.last_error, "wedged_at": h.wedged_at,
                     "test_pass_started": h.test_pass_started, "test_fail": h.test_fail,
-                    "test_running_since": h.test_running_since, "cooloff_s": h.cooloff()}
+                    "test_running_since": h.test_running_since, "cooloff_s": h.cooloff(),
+                    "resets": list(resets.times), "own_kill_lines": own["lines"],
+                    "last_own_kill_line": own["last"]}
         vram = drm_vram_used_mb(pdev)                     # the read that hung on 10-16: here, it stops the heartbeat
         seq += 1
         _write(a.out, {"pid": os.getpid(), "t": time.time(), "seq": seq, "state": state, "why": why,
@@ -381,6 +524,8 @@ class GpuWatch:
         self._started_at = 0.0
         self._lock = threading.Lock()
         self._last: Tuple[Optional[bool], str] = (None, "")
+        self.kills_path = kills_path(out)
+        self._cached: Tuple[float, Optional[Dict[str, Any]]] = (-1e9, None)
 
     def start(self) -> None:
         self._spawn()
@@ -451,6 +596,47 @@ class GpuWatch:
                 self._last = (ok, why)
         return ok, why
 
+    def reset_since(self, t0: float) -> Optional[float]:
+        """The first GT reset after wall time t0, or None. Every command on the card asks about once a second; the
+        status file is read at most twice a second for all of them. A watcher that has stopped reporting says
+        nothing: no reset is assumed."""
+        now = time.monotonic()
+        with self._lock:
+            at, st = self._cached
+            if now - at > 0.5:
+                st = self._read()
+                self._cached = (now, st)
+        if st is None or time.time() - float(st.get("t", 0)) > STALE_S:
+            return None
+        for t in st.get("resets") or []:
+            try:
+                if float(t) > t0:
+                    return float(t)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def resets_between(self, t0: float, t1: float, settle: float = 3.0) -> List[float]:
+        """The GT resets in [t0, t1]. With settle, first waits (up to that many seconds) for the child to have read
+        the kernel log past t1, so a reset that ended a step a moment ago is not missed."""
+        deadline = time.monotonic() + settle
+        while True:
+            st = self._read()
+            if st is None or float(st.get("t", 0)) > t1 + 0.2 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        times = (st or {}).get("resets")
+        if times is None:
+            times = read_resets(resets_path(self.out))
+        out: List[float] = []
+        for t in times:
+            try:
+                if t0 <= float(t) <= t1:
+                    out.append(float(t))
+            except (TypeError, ValueError):
+                continue
+        return out
+
     def vram_mb(self) -> Optional[float]:
         st = self._read()
         if st is None or time.time() - float(st.get("t", 0)) > 5.0:
@@ -494,16 +680,71 @@ def vram_mb() -> Optional[float]:
     return None if _WATCH is None else _WATCH.vram_mb()
 
 
+def reset_since(t0: float) -> Optional[float]:
+    """The wall time of the first GT reset of this card after t0, or None (no watcher: never)."""
+    return None if _WATCH is None else _WATCH.reset_since(t0)
+
+
+def resets_between(t0: float, t1: Optional[float] = None, settle: float = 3.0) -> List[float]:
+    """The GT resets of this card in [t0, t1 (now)] (no watcher: none). For the steps whose output is kept - the
+    grain service's, a P5 shot's final encode - to tell afterwards whether one ran through a reset."""
+    if _WATCH is None:
+        return []
+    return _WATCH.resets_between(t0, time.time() if t1 is None else t1, settle)
+
+
+def when(t: float) -> str:
+    """A wall time as the job logs show it."""
+    return time.strftime("%H:%M:%S", time.localtime(t))
+
+
+_kill_lock = threading.Lock()
+_kills: List[List[Optional[float]]] = []
+
+
+def _write_kills() -> None:
+    if _WATCH is None:
+        return
+    try:
+        _write(_WATCH.kills_path, {"kills": _kills})
+    except OSError:
+        pass
+
+
+def note_kill_start() -> Optional[List[Optional[float]]]:
+    """The app is about to kill a process on the card: noted BEFORE the signal, so the child cannot read the engine
+    reset it causes before it knows the kill is ours. Hand the result to note_kill_done once the process is gone."""
+    if _WATCH is None:
+        return None
+    rec: List[Optional[float]] = [time.time(), None]
+    with _kill_lock:
+        now = rec[0]
+        _kills[:] = [k for k in _kills if (k[1] if k[1] is not None else k[0] + KILL_OPEN_S) > now - KILLS_KEEP_S]
+        _kills.append(rec)
+        _write_kills()
+    return rec
+
+
+def note_kill_done(rec: Optional[List[Optional[float]]]) -> None:
+    if rec is None:
+        return
+    with _kill_lock:
+        rec[1] = time.time()
+        _write_kills()
+
+
 def active() -> bool:
     return _WATCH is not None
 
 
-def wait_usable(cancel_flag: Optional[Callable[[], bool]], what: str, poll: float = 5.0) -> None:
-    """Block until the GPU is usable (grain_auto's steps, owner 2026-10-16: "等 GPU 恢复"); a cancel ends the wait."""
+def wait_usable(cancel_flag: Optional[Callable[[], bool]], what: str, poll: float = 5.0,
+                who: str = "grain_auto") -> None:
+    """Block until the GPU is usable (grain_auto's steps, owner 2026-10-16: "等 GPU 恢复"; the card work whose
+    output is kept, after a GT reset hit it); a cancel ends the wait."""
     ok, why = gpu_usable()
     if ok:
         return
-    logger.warning("grain_auto: waiting for the GPU before {} ({})", what, why)
+    logger.warning("{}: waiting for the GPU before {} ({})", who, what, why)
     t0 = last_log = time.monotonic()
     while True:
         if cancel_flag is not None and cancel_flag():
@@ -511,12 +752,12 @@ def wait_usable(cancel_flag: Optional[Callable[[], bool]], what: str, poll: floa
         time.sleep(poll)
         ok, why = gpu_usable()
         if ok:
-            logger.info("grain_auto: the GPU is usable again after {:.0f} min; {} goes on",
-                        (time.monotonic() - t0) / 60, what)
+            logger.info("{}: the GPU is usable again after {:.0f} min; {} goes on",
+                        who, (time.monotonic() - t0) / 60, what)
             return
         if time.monotonic() - last_log > 1800:
-            logger.warning("grain_auto: still waiting for the GPU before {} ({:.0f} min; {})",
-                           what, (time.monotonic() - t0) / 60, why)
+            logger.warning("{}: still waiting for the GPU before {} ({:.0f} min; {})",
+                           who, what, (time.monotonic() - t0) / 60, why)
             last_log = time.monotonic()
 
 

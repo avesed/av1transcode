@@ -212,6 +212,26 @@ def test_what_is_done_ahead(settings, monkeypatch, src, case, want, results):
         assert prefetch.take_rpu(settings, src, case["dv"], src.with_suffix(".rpu"))
 
 
+@pytest.mark.parametrize("encoder, gate, want", [
+    ("qsv+svt", True, ["grain", "scdet", "cards"]),
+    ("qsv+svt", False, ["grain", "scdet"]),          # the running job already left its encode phase
+    ("qsv+svt", None, ["grain", "scdet"]),           # no gate: not the Prefetcher, nothing on the card
+    ("svt", True, ["grain", "scdet"]),               # no card probes in this probe mode
+])
+def test_card_probes_ahead_follow_the_scene_detection(settings, monkeypatch, src, encoder, gate, want):
+    calls = _steps(settings, monkeypatch, decision={"on": False})
+    settings.transcode.optimizer.probe_encoder = encoder
+
+    def cards(_s, _info, _plan, read, _cancel, g, progress=None):
+        calls.append("cards")
+        return (7, 9)
+    monkeypatch.setattr(opt, "cards_ahead", cards)
+    done = prefetch.prepare(settings, src, "4k", None, None, lambda: False,
+                            gate=None if gate is None else (lambda: gate))
+    assert calls == want
+    assert ("card probes (7 of 9 shots)" in done) == ("cards" in want)
+
+
 def test_no_denoise_ahead_without_room_on_the_work_volume(settings, monkeypatch, src):
     calls = _steps(settings, monkeypatch, decision={"on": True}, denoise_ahead=True)
     monkeypatch.setattr(prefetch, "room", lambda s: False)
@@ -371,7 +391,7 @@ def test_the_next_pending_job_is_got_ready_once_and_only_with_one_worker(setting
         got = []
         done = threading.Event()
 
-        def prepare(_s, source, preset, overrides, log_path, cancel, note=None, on_step=None):
+        def prepare(_s, source, preset, overrides, log_path, cancel, note=None, on_step=None, gate=None):
             got.append((Path(source).name, preset, log_path.name))
             done.set()
             return ["scene detection"]
@@ -407,7 +427,7 @@ def test_the_queue_page_sees_the_prefetch_while_it_runs_and_until_its_job_starts
         store.update(ja, status=db.RUNNING)
         inside, release = threading.Event(), threading.Event()
 
-        def prepare(_s, source, preset, overrides, log_path, cancel, note=None, on_step=None):
+        def prepare(_s, source, preset, overrides, log_path, cancel, note=None, on_step=None, gate=None):
             on_step("rpu", {})
             note("denoising", 0.25)
             inside.set()

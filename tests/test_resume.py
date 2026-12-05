@@ -28,6 +28,9 @@ def settings(tmp_path, monkeypatch):
     for d in (s.dirs.work, s.dirs.logs):
         d.mkdir(parents=True, exist_ok=True)
     s.transcode.optimizer.scenedetect_scale = ""
+    # the tests below fake one probe at a time (_probe_encode_and_score); the
+    # shared reads that batch them have tests of their own
+    s.transcode.optimizer.probe_shared_reads = False
     return s
 
 

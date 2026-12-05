@@ -44,6 +44,10 @@ class Workers(BaseModel):
     # 4K episode) and the scene detection on its result. Off until it has been watched on production: it shares the
     # card with the running job's encode phase and puts that job's grain synthesis behind it
     prefetch_denoise: bool = False
+    # ...and, with probe_encoder qsv+svt, the card probes of every shot of the next job (ShotEncoder.cards_ahead),
+    # while the running job is still encoding: two a shot, which that job's probe phase then skips. Stops when the
+    # running job leaves its encode phase and keeps what it finished
+    prefetch_cards: bool = True
     # Let the grain service run the next job's denoise ahead and the running job's grain synthesis at once (each
     # asks with "pair": true, grain/server.py) instead of the synthesis waiting for the denoise - ~25 min per 4K
     # episode with the CPU idle (12-02). Both on the B580 (denoise ~5.2 GB of its 12). A grain step that fails
@@ -275,6 +279,14 @@ class OptimizerSettings(BaseModel):
     # at 178s). The cores that look idle are pipeline bubbles the extra
     # probes cannot fill without slowing every encode. Reverted.
     probe_cpu_charge: float = 1.0
+    # Score the probes of one shot that are placed together - the seeded
+    # pair, the plain path's opening seeds, a card probe pair - in ONE ffmpeg
+    # process: the reference window is opened, seeked, prerolled and decoded
+    # once and split to one libvmaf per probe, instead of once per probe.
+    # Scores are the same frames paired the same way, so nothing downstream
+    # can tell; any failure of the shared run scores each probe again on its
+    # own through the usual path, with every fallback that path has.
+    probe_shared_reads: bool = True
     # libvmaf model configs. Accepts "path=/x.json", "version=NAME", or a bare
     # path (wrapped as path=...). Note: stock libvmaf <= 2.3.1 has no
     # ssimulacra2 model; a patched libvmaf or a ssimulacra2.json is required
@@ -1108,6 +1120,8 @@ def load_settings(config_path: Optional[Path] = None) -> Settings:
         settings.workers.prefetch_next = user_workers["prefetch_next"]
     if isinstance(user_workers.get("prefetch_denoise"), bool):
         settings.workers.prefetch_denoise = user_workers["prefetch_denoise"]
+    if isinstance(user_workers.get("prefetch_cards"), bool):
+        settings.workers.prefetch_cards = user_workers["prefetch_cards"]
     if isinstance(user_workers.get("grain_parallel"), bool):
         settings.workers.grain_parallel = user_workers["grain_parallel"]
     if "delete_source" in usettings and isinstance(usettings["delete_source"], bool):

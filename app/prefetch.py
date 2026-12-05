@@ -121,6 +121,20 @@ def take_json(settings, kind: str, k: Optional[str]) -> Optional[Any]:
     return obj
 
 
+def peek_json(settings, kind: str, k: Optional[str]) -> Optional[Any]:
+    """take_json without the taking: the stored result stays for the job (the card probes ahead read the shots
+    the scene detection ahead left for it)."""
+    if k is None:
+        return None
+    p = _file(settings, kind, k, "json")
+    if not _fresh(p):
+        return None
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
 def part_path(settings, kind: str, k: str, ext: str) -> Path:
     """Where a step writes a file result before put_file takes it in (same directory, so a rename)."""
     p = _file(settings, kind, k, f"{ext}.part")
@@ -271,10 +285,13 @@ def sweep(settings) -> None:
 
 def prepare(settings, source: Path, preset: str, overrides: Optional[dict], log_path: Optional[Path],
             cancel: Callable[[], bool], note: Optional[Callable[[str, float], None]] = None,
-            on_step: Optional[Callable[[str, dict], None]] = None) -> List[str]:
+            on_step: Optional[Callable[[str, dict], None]] = None,
+            gate: Optional[Callable[[], bool]] = None) -> List[str]:
     """Run, for one job, the steps that can go ahead; their results go into the cache. -> what was done, for the log.
     note(stage, progress 0..1) follows the step at hand; on_step(stage, detail) gets each step that ended with
-    something to say: done (with what it found), or left to the job ({"skipped": why})."""
+    something to say: done (with what it found), or left to the job ({"skipped": why}). gate() says whether the
+    card is still free for the card probes ahead (the running job is still encoding); without one they are not
+    run."""
     from app import analyzer, decisions, dovi    # local imports: the queue imports this module
 
     def at(stage: str, progress: float = 0.0) -> None:
@@ -360,6 +377,27 @@ def prepare(settings, source: Path, preset: str, overrides: Optional[dict], log_
                   denoised=engine_input != source)
         elif not cancel():
             ended("scenedetect", None, skipped="failed")
+            return done
+        else:
+            return done
+
+        # the card probes of every shot (probe_encoder qsv+svt), while the running job leaves the card alone
+        if gate is not None and bool(getattr(settings.workers, "prefetch_cards", True)) \
+                and (settings.transcode.optimizer.probe_encoder or "svt").lower() == "qsv+svt":
+            if not gate():
+                ended("card_probes", None, skipped="busy")
+                return done
+            at("card_probes")
+            try:
+                got = optimizer.cards_ahead(settings, info, plan, engine_input, cancel, gate,
+                                            lambda p: at("card_probes", p))
+            except Exception as e:  # noqa: BLE001 - the job probes on the card itself
+                logger.info("prefetch: {} card probes not done ahead: {}", source.name, e)
+                got = None
+            if got and got[0]:
+                ended("card_probes", f"card probes ({got[0]} of {got[1]} shots)", shots=got[0], of=got[1])
+            elif not cancel():
+                ended("card_probes", None, skipped="busy" if not gate() else "failed")
     return done
 
 
@@ -375,6 +413,7 @@ class Prefetcher:
         self._lock = threading.Lock()
         self._state: Optional[dict] = None             # the last prefetch, for status(); under _state_lock
         self._state_lock = threading.Lock()
+        self._running: Optional[str] = None            # the job whose encode phase kicked the prefetch
 
     def enabled(self) -> bool:
         w = self.settings.workers
@@ -393,6 +432,7 @@ class Prefetcher:
             if not job or job["id"] == running_jid or job["id"] in self._tried:
                 return False
             self._tried.add(job["id"])
+            self._running = running_jid
             self._thread = threading.Thread(target=self._run, args=(job,), name="prefetch", daemon=True)
             self._thread.start()
             return True
@@ -449,6 +489,18 @@ class Prefetcher:
                              or row.get("stage") == "cancelling")
             return polled[1]
 
+        gated = [0.0, True]
+
+        def gate() -> bool:
+            """Whether the job that kicked this prefetch is still in its encode phase, which leaves the card
+            free: its verification and grain synthesis come next, and the next job itself after that."""
+            now = time.monotonic()
+            if now - gated[0] >= _POLL_S:
+                gated[0] = now
+                row = self.store.get(self._running) if self._running else None
+                gated[1] = bool(row) and row.get("status") == "running" and row.get("stage") == "encoding"
+            return gated[1]
+
         t0 = time.monotonic()
         try:
             params = db.loads(job.get("params")) or {}
@@ -456,7 +508,7 @@ class Prefetcher:
             sweep(self.settings)
             logger.info("prefetch: getting {} ready while the running job encodes", source.name)
             done = prepare(self.settings, source, job.get("preset") or "", params.get("overrides"), log_path, cancel,
-                           note, on_step)
+                           note, on_step, gate=gate)
             stopped = cancel()
             logger.info("prefetch: {} {} in {:.0f} s: {}", source.name,
                         "stopped" if stopped else "ready", time.monotonic() - t0,

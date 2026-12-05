@@ -226,6 +226,7 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
             "av1an_workers": settings.workers.av1an_workers,
             "prefetch_next": settings.workers.prefetch_next,
             "prefetch_denoise": settings.workers.prefetch_denoise,
+            "prefetch_cards": settings.workers.prefetch_cards,
             "grain_parallel": settings.workers.grain_parallel,
             "active_worker_count": manager.worker_count(),
         }
@@ -242,12 +243,15 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
         prefetch_next = body.get("prefetch_next", settings.workers.prefetch_next)
         prefetch_denoise = body.get("prefetch_denoise", settings.workers.prefetch_denoise)
         grain_parallel = body.get("grain_parallel", settings.workers.grain_parallel)
-        if not all(isinstance(v, bool) for v in (prefetch_next, prefetch_denoise, grain_parallel)):
-            raise HTTPException(422, "prefetch_next, prefetch_denoise and grain_parallel must be true or false")
+        prefetch_cards = body.get("prefetch_cards", settings.workers.prefetch_cards)
+        if not all(isinstance(v, bool) for v in (prefetch_next, prefetch_denoise, grain_parallel, prefetch_cards)):
+            raise HTTPException(422, "prefetch_next, prefetch_denoise, prefetch_cards and grain_parallel must be "
+                                     "true or false")
         # persist (merge keeps delete_source intact)
         config.save_user_settings(settings, {"workers": {
             "concurrency": concurrency, "av1an_workers": av1an_workers, "prefetch_next": prefetch_next,
             "prefetch_denoise": prefetch_denoise, "grain_parallel": grain_parallel,
+            "prefetch_cards": prefetch_cards,
         }})
         # apply live
         settings.workers.concurrency = concurrency
@@ -255,9 +259,11 @@ def create_app(settings: Settings, store: "db.JobStore", manager: "TranscodeMana
         settings.workers.prefetch_next = prefetch_next
         settings.workers.prefetch_denoise = prefetch_denoise
         settings.workers.grain_parallel = grain_parallel
+        settings.workers.prefetch_cards = prefetch_cards
         manager.set_concurrency(concurrency)
         w = {"concurrency": concurrency, "av1an_workers": av1an_workers, "prefetch_next": prefetch_next,
-             "prefetch_denoise": prefetch_denoise, "grain_parallel": grain_parallel}
+             "prefetch_denoise": prefetch_denoise, "grain_parallel": grain_parallel,
+             "prefetch_cards": prefetch_cards}
         logger.info("Updated workers: {}", w)
         return {"ok": True, "workers": w}
 

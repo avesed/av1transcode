@@ -44,6 +44,9 @@ def settings(tmp_path, monkeypatch):
     s.dirs.logs.mkdir(parents=True, exist_ok=True)
     # unit tests don't spawn a real ffmpeg downscale pass; detect on source
     s.transcode.optimizer.scenedetect_scale = ""
+    # the tests below fake one probe at a time (_probe_encode_and_score); the
+    # shared reads that batch them have tests of their own
+    s.transcode.optimizer.probe_shared_reads = False
     return s
 
 

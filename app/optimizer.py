@@ -31,8 +31,9 @@ import sys
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import (Callable, Dict, Iterator, List, NamedTuple, Optional, Set,
+from typing import (Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set,
                     Tuple)
 
 from loguru import logger
@@ -562,6 +563,24 @@ def scdet_ahead(settings: Settings, info: MediaInfo, plan: TranscodePlan, source
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def cards_ahead(settings: Settings, info: MediaInfo, plan: TranscodePlan, source: Path,
+                cancel_flag: Callable[[], bool], gate: Callable[[], bool],
+                progress: Optional[Callable[[float], None]] = None) -> Optional[Tuple[int, int]]:
+    """The card probes of a job that has not started, for app/prefetch.py (see ShotEncoder.cards_ahead)."""
+    from app import prefetch
+
+    scratch = prefetch.cache_dir(settings) / f"cards_{time.time_ns()}"
+    scratch.mkdir(parents=True, exist_ok=True)
+    enc = None
+    try:
+        enc = ShotEncoder(settings, info, plan, source, scratch / "unused.mkv", scratch, cancel_flag=cancel_flag)
+        return enc.cards_ahead(gate, progress)
+    finally:
+        if enc is not None:
+            enc.close()
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def _render_nodes() -> List[str]:
     """The DRM render nodes this process can see, in name order."""
     return sorted(glob.glob("/dev/dri/renderD*"))
@@ -689,8 +708,10 @@ class VramBudget:
         with self._cv:
             return max(0.0, float(mb)) * self._ratio
 
-    def reserve(self, mb: float, timeout: float) -> bool:
-        """Book `mb` for one operation. False when the wait ran out.
+    def reserve(self, mb: float, timeout: float, ops: int = 1) -> bool:
+        """Book `mb` for one operation - or for `ops` of them run as one
+        process (a shared score, see ShotEncoder._score_probes), which counts
+        that many against max_ops. False when the wait ran out.
 
         One operation always fits: a budget smaller than a single score would
         otherwise deadlock the phase rather than slow it down, and the CPU
@@ -698,15 +719,16 @@ class VramBudget:
         an impossible sum.
         """
         deadline = time.monotonic() + max(0.0, timeout)
+        ops = max(1, int(ops))
         self.measured_mb()          # cached; the reservation alone is half the story
         with self._cv:
             want = max(0.0, float(mb)) * self._ratio
             while True:
                 free = self.budget - max(self._reserved, self._measured)
-                if self._ops == 0 or (want <= free and self._ops < self.max_ops):
+                if self._ops == 0 or (want <= free and self._ops + ops <= self.max_ops):
                     self._reserved += want
                     self._reserved_raw += max(0.0, float(mb))
-                    self._ops += 1
+                    self._ops += ops
                     self._booked = want
                     return True
                 left = deadline - time.monotonic()
@@ -715,25 +737,25 @@ class VramBudget:
                 self._cv.wait(min(left, self._CACHE_S))
                 self.measured_mb()
 
-    def release(self, booked: float, mb: float = 0.0) -> None:
+    def release(self, booked: float, mb: float = 0.0, ops: int = 1) -> None:
         """Give back exactly what `reserve` took - see `booked`."""
         with self._cv:
             self._reserved = max(0.0, self._reserved - max(0.0, float(booked)))
             self._reserved_raw = max(0.0, self._reserved_raw - max(0.0, float(mb)))
-            self._ops = max(0, self._ops - 1)
+            self._ops = max(0, self._ops - max(1, int(ops)))
             self._cv.notify_all()
 
     @contextlib.contextmanager
-    def hold(self, mb: float, timeout: float, what: str) -> Iterator[None]:
+    def hold(self, mb: float, timeout: float, what: str, ops: int = 1) -> Iterator[None]:
         want = self.booked(mb)
-        if not self.reserve(mb, timeout):
+        if not self.reserve(mb, timeout, ops=ops):
             raise TranscodeError(
                 f"no room on the GPU for {what} within {timeout:.0f}s "
                 f"({self.occupancy():.0f}MB of {self.budget:.0f}MB in use)")
         try:
             yield
         finally:
-            self.release(want, mb)
+            self.release(want, mb, ops=ops)
 
     # -- calibration ---------------------------------------------------
     def calibrate(self) -> None:
@@ -796,6 +818,64 @@ class VramBudget:
 
 class CommandTimeout(TranscodeError):
     """A subprocess hit its _run timeout and was killed."""
+
+
+class GpuReset(TranscodeError):
+    """A command on the card was still running when the card went through a
+    GT reset, and _run killed it rather than let it hang until its timeout.
+
+    Owner 2026-12-05: a reset leaves the SYCL scorers that were running
+    hanging, and each waited out its 90-360s SYCL timeout before its shot was
+    scored again. The command did nothing wrong, and neither did the window or
+    the read, so no failure streak moves for it: the caller runs it again at
+    once, the way it would after any failure (on the CPU while the watcher
+    keeps the card out after the reset).
+    """
+
+    def __init__(self, msg: str, at: float) -> None:
+        super().__init__(msg)
+        self.at = at
+
+
+class _ResetSeen(Exception):
+    """_communicate: the GPU watcher saw a GT reset after the command started."""
+
+    def __init__(self, at: float) -> None:
+        super().__init__(at)
+        self.at = at
+
+
+# arguments that put an ffmpeg command on the card (see _touches_card)
+_CARD_FLAGS = frozenset(("-hwaccel", "-vaapi_device", "-init_hw_device", "-qsv_device",
+                         "-filter_hw_device"))
+_CARD_WORDS = ("libvmaf_sycl", "sycl_device=", "av1_vaapi", "av1_qsv")
+
+
+def _touches_card(args) -> bool:
+    """Whether a command runs anything on the GPU: a hardware decode, a card
+    encode, a SYCL scorer, a Vulkan filter chain."""
+    if isinstance(args, (str, bytes)):
+        return False
+    for a in args:
+        a = str(a)
+        if a in _CARD_FLAGS or any(w in a for w in _CARD_WORDS):
+            return True
+    return False
+
+
+def _reset_bound(args) -> bool:
+    """Whether _run kills a command when a GT reset hits it (see GpuReset):
+    one on the card that scores (libvmaf, the SYCL scorers and the zero-copy
+    ones; a CPU libvmaf behind a VA-API reference read too), encodes a probe
+    on it (av1_vaapi), or applies a DV P5 RPU there (libplacebo on Vulkan: a
+    P5 shot's final encode, a P5 shard - run again by _card_redo). Seconds to
+    a few minutes each; the long commands - scene detection, and the grain
+    service's steps in their own container - are left to finish, and asked
+    about afterwards (resets_between)."""
+    if not _touches_card(args):
+        return False
+    return any("libvmaf" in str(a) or "libplacebo" in str(a) or str(a) == "av1_vaapi"
+               for a in args)
 
 
 class GraphRebuilt(TranscodeError):
@@ -984,6 +1064,25 @@ class ShotEncoder:
         self._zc_streak = 0
         self._zc_scored = 0
         self._zc_fallbacks = 0
+        # probe_shared_reads (see _score_probes): runs that worked, probes that
+        # had to be scored on their own after one failed, and the failure
+        # streak that turns sharing off for the job
+        self._shared_lock = threading.Lock()
+        self._shared_scored = 0
+        self._shared_fallbacks = 0
+        self._shared_streak = 0
+        self._shared_off = False
+        self._card_merge_streak = 0
+        self._card_merge_off = False
+        # probe-phase card commands killed because a GT reset hit them (see _run),
+        # and card work whose output is kept done again for one (_card_redo)
+        self._reset_kills = 0
+        self._reset_redos = 0
+        # when each P5 shot's final encode ran on the card, for the check after
+        # the phase (_card_runs_hit)
+        self._card_runs: Dict[int, Tuple[float, float]] = {}
+        # this encoder runs the card probes of a job that has not started (cards_ahead)
+        self._cards_ahead = False
         # windows whose hardware read had its filter graph rebuilt, with
         # ffmpeg's reason (see _note_rebuild), and every window already warned
         # about for a rebuild, hardware or software
@@ -1544,9 +1643,41 @@ class ShotEncoder:
             return "vmaf"
         return Path(out).name
 
+    # how often a command on the card asks the watcher whether a GT reset
+    # has hit it (see _run)
+    _RESET_POLL_S = 1.0
+
+    def _communicate(self, proc: subprocess.Popen, timeout: Optional[int],
+                     since: Optional[float]) -> str:
+        """proc.communicate(), and with `since` (the wall time the command
+        started) a GPU reset after it ends the wait: _ResetSeen."""
+        if since is None:
+            return proc.communicate(timeout=timeout)[0]
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            step = self._RESET_POLL_S
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(proc.args, timeout)
+                step = min(step, left)
+            try:
+                # a retried communicate() loses none of the output
+                return proc.communicate(timeout=step)[0]
+            except subprocess.TimeoutExpired:
+                at = gpuwatch.reset_since(since)
+                if at is not None:
+                    raise _ResetSeen(at)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
+
     def _run(self, args: List[str], timeout: Optional[int] = None) -> str:
+        """Run a command to the end; its output. A score or a probe encode on
+        the card (_reset_bound) is killed and raised as GpuReset when the card
+        goes through a GT reset after it started (see GpuReset)."""
         self._check_cancel()
         self._log("$ " + " ".join(map(str, args)))
+        since = time.time() if gpuwatch.active() and _reset_bound(args) else None
         try:
             proc = subprocess.Popen(
                 args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1558,7 +1689,18 @@ class ShotEncoder:
             self._procs.add(proc)
         stop, peak, mon = self._monitor_peak_rss(proc.pid)
         try:
-            out, _ = proc.communicate(timeout=timeout)
+            out = self._communicate(proc, timeout, since)
+        except _ResetSeen as r:
+            self._terminate(proc)
+            self._release_pipes(proc)
+            with self._shared_lock:
+                self._reset_kills += 1
+            when = time.strftime("%H:%M:%S", time.localtime(r.at))
+            ran = r.at - (since or r.at)
+            logger.warning("optimizer: a GPU reset at {} hit {} ({:.0f}s into it); killed it, "
+                           "it runs again now", when, self._cmd_desc(args), ran)
+            self._log(f"gpu reset at {when}: killed {self._cmd_desc(args)} (pid {proc.pid})")
+            raise GpuReset(f"killed by the GPU reset at {when}: {args[0]}", r.at)
         except subprocess.TimeoutExpired:
             self._terminate(proc)
             # what it printed before the stall, which communicate() kept: a
@@ -1569,12 +1711,7 @@ class ShotEncoder:
                 partial = ""
             # release the pipes so communicate()'s reader threads and fds
             # don't linger after we abandon the process
-            for stream in (proc.stdout, proc.stderr):
-                if stream:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+            self._release_pipes(proc)
             stalled = CommandTimeout(f"command timed out after {timeout}s: {args[0]}")
             stalled.output = partial or ""
             raise stalled
@@ -1607,6 +1744,15 @@ class ShotEncoder:
             raise failed
         return out
 
+    @staticmethod
+    def _release_pipes(proc: subprocess.Popen) -> None:
+        for stream in (proc.stdout, proc.stderr):
+            if stream:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
     def _run_read(self, args: List[str], timeout: int, read: str,
                   window: Optional[Tuple[int, int]] = None,
                   strict: Optional[bool] = None) -> str:
@@ -1629,6 +1775,8 @@ class ShotEncoder:
         strict = ("-hwaccel" in args) if strict is None else strict
         try:
             out = self._run(args, timeout=timeout)
+        except GpuReset:
+            raise           # whatever it logged before it was killed
         except TranscodeError as e:
             why = graph_rebuilt(getattr(e, "output", None) or str(e))
             if why is None or (self.cancel_flag and self.cancel_flag()):
@@ -1646,17 +1794,31 @@ class ShotEncoder:
         return out
 
     def _terminate(self, proc: subprocess.Popen) -> None:
+        """Stop a command: SIGTERM, then SIGKILL after 10s. A command on the
+        card is noted with the GPU watcher first: killing one that hangs there
+        makes the driver reset its engine, and those lines are not a fault
+        (see gpuwatch.own_kill)."""
+        note = (gpuwatch.note_kill_start()
+                if proc.returncode is None and _touches_card(getattr(proc, "args", None)) else None)
         try:
-            os.killpg(os.getpgid(proc.pid), 15)  # SIGTERM
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
             try:
-                os.killpg(os.getpgid(proc.pid), 9)
+                os.killpg(os.getpgid(proc.pid), 15)  # SIGTERM
             except (ProcessLookupError, PermissionError, OSError):
                 pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), 9)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                if note is not None:
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+        finally:
+            gpuwatch.note_kill_done(note)
 
     def _kill_all(self) -> None:
         with self._proc_lock:
@@ -1942,9 +2104,14 @@ class ShotEncoder:
         patch does not cover, the old decoder context is destroyed under
         frames still in flight - what crashed iHD under zero-copy scoring.
         Its info output goes to a file beside the job, read when it ends.
+
+        A hardware pass a GT reset ran through is kept, and said so in the
+        log: at worst a few cuts around it are off (b580 session 2026-12-05),
+        not worth another pass over the source.
         """
         self._log("$ " + " ".join(args))
         self._check_cancel()
+        t_start = time.time()
         err_path = (self.tempdir / f"scdet_{time.time_ns()}.log") if "-hwaccel" in args else None
         err = open(err_path, "w", errors="replace") if err_path else subprocess.DEVNULL
         try:
@@ -2005,6 +2172,12 @@ class ShotEncoder:
             raise TranscodeError(f"scdet pass failed (rc={rc})")
         if why:
             raise TranscodeError(f"ffmpeg rebuilt the filter graph of the hardware read ({why})")
+        hit = gpuwatch.resets_between(t_start) if _touches_card(args) else []
+        if hit:
+            at = ", ".join(gpuwatch.when(t) for t in hit[:5])
+            logger.warning("optimizer: the scene detection read on the card ran through GPU reset(s) "
+                           "at {}; kept - a few cuts around then may be off", at)
+            self._log(f"gpu reset at {at} during the scdet pass; kept")
         return scores
 
     # How far a frame interval may stray from 1/fps before it counts as a
@@ -2194,7 +2367,9 @@ class ShotEncoder:
         scores: List[float] = []
         cmds = self._scdet_cmds()
         kept = self._scdet_from_resume(cmds)
-        ahead = kept if kept is not None else self._scdet_from_prefetch(cmds)
+        ahead = kept if kept is not None else self._scdet_from_prefetch(cmds, take=not self._cards_ahead)
+        if ahead is None and self._cards_ahead:
+            raise TranscodeError("no scene detection done ahead to probe from")
         if ahead is not None:
             scores = ahead
         label_used = "ahead"
@@ -2254,12 +2429,15 @@ class ShotEncoder:
         logger.info("optimizer: scene detection of {} kept from before the job stopped", self.source.name)
         return scores
 
-    def _scdet_from_prefetch(self, cmds: List[Tuple[str, List[str]]]) -> Optional[List[float]]:
+    def _scdet_from_prefetch(self, cmds: List[Tuple[str, List[str]]],
+                             take: bool = True) -> Optional[List[float]]:
         """The scores of a scdet pass the prefetch ran while the job before this one encoded (see scdet_ahead),
-        with the timeline it read (_frame_pts, _frame_mafd); None when there is none for exactly these commands."""
+        with the timeline it read (_frame_pts, _frame_mafd); None when there is none for exactly these commands.
+        take=False leaves them for the job (the card probes ahead read the same shots, see cards_ahead)."""
         from app import prefetch
 
-        got = prefetch.take_json(self.settings, "scdet", self._scdet_key(cmds))
+        k = self._scdet_key(cmds)
+        got = (prefetch.take_json if take else prefetch.peek_json)(self.settings, "scdet", k)
         try:
             scores = [float(x) for x in got["scores"]]
             pts = [float(x) for x in got["pts"]]
@@ -2765,7 +2943,11 @@ class ShotEncoder:
         repeat reads in page cache.
         """
         try:
-            self._extract_window(w0, w1, dest, vf=vf, apply_dv=self._p5)
+            if self._p5:
+                self._card_redo(f"the DV shard of shot {idx}",
+                                lambda: self._extract_window(w0, w1, dest, vf=vf, apply_dv=True))
+            else:
+                self._extract_window(w0, w1, dest, vf=vf, apply_dv=False)
         except TranscodeError as e:
             raise TranscodeError(f"DV shard for shot {idx}: {e}") from e
 
@@ -3287,9 +3469,8 @@ class ShotEncoder:
             width = int(self.opt.probe_bracket_width or 0)
             budget = self._probe_budget(grid)
             order = seed_crfs(grid) if width > 0 else sorted(set(grid))
-            for crf in order[:budget]:
-                _, _, scores[crf] = self._probe_encode_and_score(
-                    idx, w0, w1, crf, lp, shard)
+            # chosen before any is scored, so one read of the reference serves them all
+            scores.update(self._probe_many(idx, w0, w1, order[:budget], lp, shard))
             if width <= 0:
                 return scores
             while len(scores) < budget:
@@ -3315,6 +3496,42 @@ class ShotEncoder:
 
     def _probe_encode_and_score(self, idx: int, w0: int, w1: int, crf: int,
                                 lp: int, shard: Optional[Path]) -> Tuple[int, int, float]:
+        ivf = self._probe_encode(idx, w0, w1, crf, lp, shard)
+        try:
+            score = self._score_probe(w0, w1, ivf, idx, crf, shard)
+        finally:
+            if not self.opt.keep_probes:
+                _unlink(ivf)
+        return idx, crf, score
+
+    def _probe_many(self, idx: int, w0: int, w1: int, crfs: List[int], lp: int,
+                    shard: Optional[Path]) -> Dict[int, float]:
+        """Probe the window at every CRF of `crfs`, which were all chosen
+        before any of them was scored: encoded one after another as ever,
+        then scored together against one read of the reference
+        (_score_probes). One CRF, or probe_shared_reads off, is the old
+        encode-score-encode-score."""
+        crfs = list(dict.fromkeys(crfs))
+        if not self._shared_reads(len(crfs)):
+            out: Dict[int, float] = {}
+            for crf in crfs:
+                self._check_cancel()
+                out[crf] = self._probe_encode_and_score(idx, w0, w1, crf, lp, shard)[2]
+            return out
+        ivfs: List[Tuple[Path, int]] = []
+        try:
+            for crf in crfs:
+                self._check_cancel()
+                ivfs.append((self._probe_encode(idx, w0, w1, crf, lp, shard), crf))
+            return self._score_probes(w0, w1, ivfs, idx, shard)
+        finally:
+            if not self.opt.keep_probes:
+                for ivf, _ in ivfs:
+                    _unlink(ivf)
+
+    def _probe_encode(self, idx: int, w0: int, w1: int, crf: int, lp: int,
+                      shard: Optional[Path]) -> Path:
+        """One SVT probe encode of [w0, w1) at `crf`; the ivf it wrote."""
         ivf = self.probe_dir / f"probe_{idx:05d}_{crf}.ivf"
         in_args, vf = self._probe_input(w0, w1, shard, lp=lp, encode=True)
         exact_vf, exact_out = self._window_encode(w0, w1, shard)
@@ -3332,14 +3549,13 @@ class ShotEncoder:
             args += ["-g", str(self.video.keyint), "-keyint_min", str(self.video.keyint)]
         args += ["-svtav1-params", ":".join(f"{k}={v}" for k, v in svt.items()),
                  "-pix_fmt", self._pix_fmt(), "-f", "ivf", str(ivf)]
-        self._run_read(args, 3600, "probe encode", (w0, w1))
-        score = self._score_probe(w0, w1, ivf, idx, crf, shard)
-        if not self.opt.keep_probes:
-            try:
-                ivf.unlink()
-            except OSError:
-                pass
-        return idx, crf, score
+        try:
+            self._run_read(args, 3600, "probe encode", (w0, w1))
+        except BaseException:
+            if not self.opt.keep_probes:
+                _unlink(ivf)
+            raise
+        return ivf
 
     # ------------------------------------------------------------------
     # The GPU probe path. Opt-in through probe_encoder="qsv"; nothing above
@@ -3376,7 +3592,7 @@ class ShotEncoder:
         return g
 
     @contextlib.contextmanager
-    def _gpu_slot(self, what: str, mb: Optional[float] = None) -> Iterator[None]:
+    def _gpu_slot(self, what: str, mb: Optional[float] = None, ops: int = 1) -> Iterator[None]:
         """Hold room on the card for one operation. The same budget the scores
         book against: encode engine and compute engine are separate, but they
         share the one pool of memory, and it was exhausting that which cost a
@@ -3386,7 +3602,7 @@ class ShotEncoder:
         if not ok:
             raise TranscodeError(f"GPU not usable for {what}: {why}")
         with self._gpu_vram.hold(mb if mb is not None else self._est_score_mb(None),
-                                 self._GPU_SLOT_WAIT, what):
+                                 self._GPU_SLOT_WAIT, what, ops=ops):
             yield
 
     def _qsv_probe_encode(self, w0: int, w1: int, q: int, out: Path,
@@ -3477,6 +3693,45 @@ class ShotEncoder:
                             self._est_qsv_probe_mb(w1 - w0)):
             self._run_read(args, 3600, "card probe encode", (w0, w1))
 
+    def _qsv_probe_encode_many(self, w0: int, w1: int, items: List[Tuple[int, Path]],
+                               shard: Optional[Path] = None) -> None:
+        """_qsv_probe_encode for every (q, out) of `items` from ONE read of
+        the window: decoded on the card (a shard: read and uploaded) once and
+        split to one av1_vaapi encoder per q, each with the output options
+        _qsv_probe_encode gives its one encoder."""
+        if len(items) == 1:
+            self._qsv_probe_encode(w0, w1, items[0][0], items[0][1], shard)
+            return
+        head = [self.ffmpeg, "-hide_banner", "-loglevel", "info", "-nostats", "-y", "-threads", "4"]
+        if shard is not None:
+            nodes = _render_nodes()
+            if not nodes:
+                raise TranscodeError("card probe encode: no /dev/dri render node")
+            exact_vf, exact_out = self._window_encode(w0, w1, shard)
+            head += ["-vaapi_device", nodes[0], "-i", str(shard)]
+            chain = exact_vf + ["format=p010le", "hwupload"]
+        else:
+            chain = []
+            rate = self._probing_rate()
+            if rate > 1:
+                chain.append(self._probe_fps_vf(rate))
+            scale = self._probe_scale()
+            if scale:
+                chain.append(f"scale_vaapi={scale.replace('x', ':')}")
+            exact_vf, exact_out = self._window_encode(w0, w1)
+            chain += exact_vf
+            head += [*self._hwdec_args(), "-ss", self._seek(w0), "-i", str(self.source)]
+        n = len(items)
+        graph = ("[0:v:0]" + ",".join([*chain, f"split={n}"])
+                 + "".join(f"[enc{k}]" for k in range(n)))
+        args = head + ["-filter_complex", graph]
+        for k, (q, out) in enumerate(items):
+            args += ["-map", f"[enc{k}]", *exact_out, "-c:v", "av1_vaapi", "-rc_mode", "ICQ",
+                     "-global_quality", str(q), "-f", "ivf", str(out)]
+        qs = ",".join(str(q) for q, _ in items)
+        with self._gpu_slot(f"probe encodes q={qs}", n * self._est_qsv_probe_mb(w1 - w0), ops=n):
+            self._run_read(args, 3600, "card probe encode", (w0, w1))
+
     def _probe_shot_qsv(self, idx: int, s0: int, s1: int,
                         qgrid: List[int]) -> Tuple[Dict[int, float], Dict[int, float]]:
         """Both ends of the q grid. Two probes, and the chord between them.
@@ -3518,13 +3773,60 @@ class ShotEncoder:
             _, probe_vf = self._probe_input(w0, w1)
             shard = self._acquire_shard(idx, w0, w1, probe_vf)
         try:
-            for q in (lo, hi):
-                self._check_cancel()
-                scores[q], bpf[q] = self._qsv_score(idx, w0, w1, q, shard)
+            if self._shared_reads(2):
+                scores, bpf = self._qsv_score_together(idx, w0, w1, [lo, hi], shard)
+            else:
+                for q in (lo, hi):
+                    self._check_cancel()
+                    scores[q], bpf[q] = self._qsv_score(idx, w0, w1, q, shard)
         finally:
             if shard is not None:
                 self._release_shard(idx)
         return scores, bpf
+
+    def _qsv_score_together(self, idx: int, w0: int, w1: int, qs: List[int],
+                            shard: Optional[Path]) -> Tuple[Dict[int, float], Dict[int, float]]:
+        """_qsv_score for every q of `qs`: the card encodes them one after
+        another, then one read of the reference scores them all
+        (_score_probes)."""
+        frames = max(1, (w1 - w0) // self._probing_rate())     # see _qsv_score
+        # registered before the encode: a failed one leaves a partial file
+        ivfs = [(self.probe_dir / f"gpuprobe_{idx:05d}_{q}.ivf", q) for q in qs]
+        bpf: Dict[int, float] = {}
+        try:
+            self._check_cancel()
+            if not self._card_merge_off:
+                try:
+                    self._qsv_probe_encode_many(w0, w1, [(q, ivf) for ivf, q in ivfs], shard)
+                    with self._shared_lock:
+                        self._card_merge_streak = 0
+                    merged = True
+                except (GraphRebuilt, GpuReset):
+                    # the window, as from the encodes one by one; a reset: the
+                    # card is out for now, and the shot is probed with SVT
+                    raise
+                except TranscodeError as e:
+                    if self.cancel_flag and self.cancel_flag():
+                        raise
+                    self._card_merge_failed(w0, w1, idx, e)
+                    merged = False
+            else:
+                merged = False
+            if not merged:
+                for ivf, q in ivfs:
+                    self._check_cancel()
+                    self._qsv_probe_encode(w0, w1, q, ivf, shard)
+            for ivf, q in ivfs:
+                try:
+                    size = ivf.stat().st_size
+                except OSError:
+                    size = 0
+                bpf[q] = size / frames
+            return self._score_probes(w0, w1, ivfs, idx, shard), bpf
+        finally:
+            if not self.opt.keep_probes:
+                for ivf, _ in ivfs:
+                    _unlink(ivf)
 
     def _qsv_score(self, idx: int, w0: int, w1: int, q: int,
                    shard: Optional[Path] = None) -> Tuple[float, float]:
@@ -3838,8 +4140,10 @@ class ShotEncoder:
             b = min(hi, max(lo, int(round(seed)) + step))
             if a == b:
                 a, b = lo, hi
-            probe(a)
-            probe(b)
+            # placed together, so scored together: one read of the reference
+            self._check_cancel()
+            scores.update(self._probe_many(idx, w0, w1, [c for c in (a, b) if c not in scores],
+                                           lp, shard))
             while len(scores) < budget:
                 if bracket_for(list(scores.items()), self.target) is not None:
                     break                          # straddled: pick_crf does the rest
@@ -3955,6 +4259,124 @@ class ShotEncoder:
         v = bpf[max(bpf)]
         return math.log(v) if v > 0 else None
 
+    # Card probes ahead (cards_ahead): how many shots at once, and the share of
+    # the card they may book. The running job is in its encode phase, which
+    # needs the CPU and not the card - but a P5 job's encodes apply the RPU on
+    # the card, and its verification scores there next - so this stays small.
+    _CARDS_AHEAD_WORKERS = 2
+    _CARDS_AHEAD_VRAM_MB = 3000.0
+    _CARDS_AHEAD_SAVE_EVERY = 25
+
+    def _cards_key(self, shots: List[Shot]) -> Optional[str]:
+        """The prefetch key of the card probes of `shots`: the encode input,
+        the shots and their probe windows, and everything else a card probe's
+        scores and bytes depend on."""
+        from app import prefetch  # local import: prefetch reaches back into this module
+
+        return prefetch.key(self.source, "cards", [list(s) for s in shots],
+                            [list(self._probe_window(*s)) for s in shots], self._qsv_grid(),
+                            self._probing_rate(), self._probe_scale(), self._model_cfg(), self.metric,
+                            self._pix_fmt(), bool(self._p5), self._vmaf_features())
+
+    def cards_ahead(self, gate: Callable[[], bool],
+                    progress: Optional[Callable[[float], None]] = None) -> Optional[Tuple[int, int]]:
+        """The card probes (_probe_shot_qsv) of every shot of a job that has
+        not started, run while the job before it encodes, for its
+        probe_all_verified to take (_cards_from_prefetch). -> (shots done,
+        shots), or None when there is nothing to do ahead.
+
+        That job's probe phase then runs SVT probes only. A card probe does
+        not depend on anything the probe phase learns - the fit only decides
+        where a shot's SVT probes start - so doing it early changes nothing
+        but when. Measured on the production logs, a 4K episode's card probes
+        are ~2 a shot and the card is otherwise idle in the encode phase
+        before it.
+
+        Stops, keeping what it finished, as soon as `gate` says no (the
+        running job left its encode phase) or the prefetch is cancelled.
+        """
+        from app import prefetch
+
+        if self._probe_mode() != "qsv+svt":
+            return None
+        if prefetch.peek_json(self.settings, "scdet", self._scdet_key(self._scdet_cmds())) is None:
+            return None
+        self._cards_ahead = True
+        shots = self.detect_shots()
+        k = self._cards_key(shots)
+        if k is None:
+            return None
+        qgrid = self._qsv_grid()
+        self._probe_worker_count = self._CARDS_AHEAD_WORKERS
+        self._gpu_vram.budget = min(self._gpu_vram.budget, self._CARDS_AHEAD_VRAM_MB)
+        self._gpu_vram.max_ops = min(self._gpu_vram.max_ops, 2 * self._CARDS_AHEAD_WORKERS)
+        done: Dict[str, dict] = {}
+        lock = threading.Lock()
+        n = len(shots)
+        user_cancel = self.cancel_flag
+        self.cancel_flag = lambda: bool(user_cancel and user_cancel()) or not gate()
+
+        def save() -> None:
+            with lock:
+                rec = {"shots": dict(done)}
+            prefetch.put_json(self.settings, "cards", k, rec)
+
+        def one(idx: int) -> None:
+            if self.cancel_flag():
+                return
+            s0, s1 = shots[idx]
+            try:
+                qs, bpf = self._probe_shot_qsv(idx, s0, s1, qgrid)
+            except Exception as e:  # noqa: BLE001 - the job probes this shot itself
+                if not self.cancel_flag():
+                    self._log(f"card probes ahead: shot {idx:05d} left to the job: {e}")
+                return
+            w0, w1 = self._probe_window(s0, s1)
+            with lock:
+                done[str(idx)] = {"s0": s0, "s1": s1, "w0": w0, "w1": w1,
+                                  "qs": {str(q): v for q, v in qs.items()},
+                                  "bpf": {str(q): v for q, v in bpf.items()}}
+                m = len(done)
+            if m % self._CARDS_AHEAD_SAVE_EVERY == 0:
+                save()
+            if progress is not None:
+                progress(m / max(n, 1))
+
+        try:
+            with ThreadPoolExecutor(self._CARDS_AHEAD_WORKERS) as ex:
+                list(ex.map(one, range(n)))
+        finally:
+            self.cancel_flag = user_cancel
+            save()
+        logger.info("prefetch: card probes of {}: {} of {} shot(s){}", self.source.name, len(done), n,
+                    "" if len(done) == n else " (stopped: the running job left its encode phase)"
+                    if not gate() else "")
+        return len(done), n
+
+    def _cards_from_prefetch(self, shots: List[Shot]) -> Dict[int, Tuple[Dict[int, float], Dict[int, float]]]:
+        """The card probes cards_ahead ran for these very shots - {idx: (scores, bytes per frame)} - each
+        checked against the shot and window it was made for; {} when there are none."""
+        from app import prefetch
+
+        got = prefetch.take_json(self.settings, "cards", self._cards_key(shots))
+        out: Dict[int, Tuple[Dict[int, float], Dict[int, float]]] = {}
+        try:
+            for key, rec in ((got or {}).get("shots") or {}).items():
+                idx = int(key)
+                if not 0 <= idx < len(shots) or tuple(shots[idx]) != (int(rec["s0"]), int(rec["s1"])):
+                    continue
+                if tuple(self._probe_window(*shots[idx])) != (int(rec["w0"]), int(rec["w1"])):
+                    continue
+                out[idx] = ({int(q): float(v) for q, v in rec["qs"].items()},
+                            {int(q): float(v) for q, v in rec["bpf"].items()})
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return {}
+        if out:
+            logger.info("optimizer: card probes of {} of {} shot(s) were done ahead, while the previous job "
+                        "encoded", len(out), len(shots))
+            self._log(f"card probes ahead: {len(out)} of {len(shots)} shot(s)")
+        return out
+
     def probe_all_verified(self, shots: List[Shot],
                            grid: List[int]) -> ProbeSamples:
         """Probe every shot with SVT, using the card to choose where to start.
@@ -3996,6 +4418,7 @@ class ShotEncoder:
         if len(pairs) >= self._VERIFY_MIN_PAIRS:
             state["fit"] = self._refit_verified(list(pairs))
         todo = [i for i in range(len(shots)) if i not in kept]
+        ahead = self._cards_from_prefetch(shots) if todo else {}
         self._log(f"verified gpu probing: {len(seeds)} seed shot(s) of "
                   f"{len(shots)}, q grid {qgrid}")
 
@@ -4012,9 +4435,12 @@ class ShotEncoder:
             s0, s1 = shots[idx]
             q_star, qs, bpf = None, None, None
             try:
-                qs, bpf = self._probe_shot_qsv(idx, s0, s1, qgrid)
-                with lock:
-                    qsv_spent[0] += len(qs)
+                if idx in ahead:
+                    qs, bpf = ahead[idx]
+                else:
+                    qs, bpf = self._probe_shot_qsv(idx, s0, s1, qgrid)
+                    with lock:
+                        qsv_spent[0] += len(qs)
                 q_star = self._crossing(qs)
             except GraphRebuilt as e:
                 # the source changes stream parameters inside this window,
@@ -4103,9 +4529,12 @@ class ShotEncoder:
         self._log_phase_memory("probing", peak[0])
         spent = sum(len(v) for v in samples.values())
         if samples:
+            early = sum(len(ahead[i][0]) for i in ahead)
             self._mem_log(f"probes: {spent} for {len(samples)} shot(s), "
                           f"{spent / len(samples):.2f} per shot (SVT), plus "
-                          f"{qsv_spent[0]} on the card{self._zc_summary()}")
+                          f"{qsv_spent[0]} on the card"
+                          + (f" and {early} on the card ahead" if early else "")
+                          + self._zc_summary())
 
         fit = state["fit"]
         if fit:
@@ -4211,6 +4640,183 @@ class ShotEncoder:
             self._hwdec_read_ok()
         return score
 
+    # A shared score that fails this many times in a row - any shared score
+    # that works resets it - stops sharing for the rest of the job: every
+    # failure costs the shared run AND the separate scores after it.
+    _SHARED_MAX_STREAK = 3
+    # Most probes one shared run scores: the plain path opens on three seeds.
+    # A longer list (a whole grid swept) is scored in runs of this many.
+    _SHARED_MAX = 3
+    # How long a shared run waits for room on the card. Shorter than a single
+    # score's wait: it books every probe it scores at once, and when it gives
+    # up the probes are scored one by one, each with its own full wait.
+    _SHARED_SLOT_WAIT = 30.0
+
+    def _shared_reads(self, n: int) -> bool:
+        """Whether `n` probes of one shot are scored in one shared run."""
+        return (n > 1 and bool(self.opt.probe_shared_reads) and self.metric == "vmaf"
+                and not self._shared_off)
+
+    def _score_probes(self, w0: int, w1: int, items: List[Tuple[Path, int]], idx: int,
+                      shard: Optional[Path] = None) -> Dict[int, float]:
+        """Score several distorted windows of [w0, w1) - (file, crf) - that
+        already exist, against as few reads of the reference as it takes.
+
+        Every score reads the same reference window: open the source, seek,
+        preroll the group of pictures, decode, subsample. Measured on 4K HEVC
+        before zero-copy, a score cost 1.67s fixed plus 0.075s per scored
+        frame, and the per-frame part was exactly that decode; 1.2-1.4s of
+        the fixed part was the open, seek and preroll. Zero-copy moved the
+        decode onto the card, where it is still one decode session per score.
+        Here the read is made once per run of up to _SHARED_MAX probes and
+        split to one libvmaf each (_vmaf_cmd_shared): the same frames, paired
+        by index the same way, so the same scores.
+
+        Anything a shared run cannot do - no room on the card, a failure, a
+        graph rebuilt - scores the probes one by one through _score_probe,
+        whose fallbacks and streaks are exactly what a single probe gets.
+        """
+        scores: Dict[int, float] = {}
+        rest = list(items)
+        while len(rest) > 1 and self._shared_reads(len(rest)):
+            run, rest = rest[:self._SHARED_MAX], rest[self._SHARED_MAX:]
+            if len(run) < 2:
+                rest = run + rest
+                break
+            got = self._score_shared_run(w0, w1, run, idx, shard)
+            if got is None:
+                rest = run + rest
+                break
+            scores.update(got)
+        for path, crf in rest:
+            scores[crf] = self._score_probe(w0, w1, path, idx, crf, shard)
+        return scores
+
+    def _score_shared_run(self, w0: int, w1: int, run: List[Tuple[Path, int]], idx: int,
+                          shard: Optional[Path]) -> Optional[Dict[int, float]]:
+        """One shared run (see _score_probes), or None when each probe of it
+        should be scored on its own instead."""
+        try:
+            return self._score_shared(w0, w1, run, idx, shard)
+        except GraphRebuilt as e:
+            if self.cancel_flag and self.cancel_flag():
+                raise
+            # the window, not the sharing: its card reads go to software from
+            # now on, the separate scores included (see _note_rebuild)
+            self._note_rebuild(w0, w1, e)
+            return None
+        except GpuReset:
+            if self.cancel_flag and self.cancel_flag():
+                raise
+            return None     # the reset, not the sharing: no streak, scored one by one now
+        except TranscodeError as e:
+            if self.cancel_flag and self.cancel_flag():
+                raise
+            self._shared_failed(w0, w1, idx, len(run), e)
+            return None
+
+    def _card_merge_failed(self, w0: int, w1: int, idx: int, err: TranscodeError) -> None:
+        """A merged card encode (_qsv_probe_encode_many) failed: its probes are
+        encoded one by one, and a run of such failures stops merging for the
+        job, as for shared scores."""
+        with self._shared_lock:
+            self._card_merge_streak += 1
+            streak = self._card_merge_streak
+            flip = streak >= self._SHARED_MAX_STREAK and not self._card_merge_off
+            if flip:
+                self._card_merge_off = True
+        text = str(err).strip()
+        tail = text.splitlines()[-1][:160] if text else err.__class__.__name__
+        logger.warning("optimizer: the merged card encode of shot {} frames [{}, {}) failed ({}); "
+                       "encoding its probes one by one{}", idx, w0, w1, tail,
+                       f"; {streak} in a row, the rest of the job encodes them one by one"
+                       if flip else "")
+        self._log(f"merged card encode failure shot {idx:05d}: {err}")
+
+    def _shared_failed(self, w0: int, w1: int, idx: int, n: int, err: TranscodeError) -> None:
+        with self._shared_lock:
+            self._shared_streak += 1
+            self._shared_fallbacks += n
+            streak = self._shared_streak
+            flip = streak >= self._SHARED_MAX_STREAK and not self._shared_off
+            if flip:
+                self._shared_off = True
+        text = str(err).strip()
+        tail = text.splitlines()[-1][:160] if text else err.__class__.__name__
+        logger.warning("optimizer: the shared score of shot {} frames [{}, {}) failed ({}); "
+                       "scoring its {} probes one by one{}", idx, w0, w1, tail, n,
+                       f"; {streak} in a row, the rest of the job scores every probe on its own"
+                       if flip else "")
+        self._log(f"shared score failure shot {idx:05d}: {err}")
+
+    def _score_shared(self, w0: int, w1: int, run: List[Tuple[Path, int]], idx: int,
+                      shard: Optional[Path]) -> Optional[Dict[int, float]]:
+        """Score `run` in one process: the read _score_probe would pick for
+        one of them - zero-copy, a card or software reference read, a DV
+        shard - made once. None when there is no room on the card."""
+        n = len(run)
+        frames = (w1 - w0) // self._probing_rate()
+        window = (w0, w1)
+        sycl = self._sycl_device()
+        zc = sycl >= 0 and shard is None and window not in self._zc_bad and self._zero_copy()
+        ref_args, ref_vf = self._probe_input(w0, w1, shard)
+        hw = False
+        if not zc and shard is None and window not in self._hwdec_bad:
+            ref_args, ref_vf, hw = self._reference_read(ref_args, ref_vf)
+        need = booked = 0.0
+        if sycl >= 0:
+            # booked as n separate scores, which over-books by the reads it
+            # shares: the safe direction, and calibration takes it from there
+            need = n * (self._est_zc_score_mb() if zc else self._est_score_mb(frames))
+            booked = self._gpu_vram.booked(need)
+            if not self._gpu_vram.reserve(need, self._SHARED_SLOT_WAIT, ops=n):
+                return None
+        try:
+            scores = self._score_vmaf_shared(
+                sycl, run, ref_args, ref_vf, idx,
+                timeout=self._sycl_timeout(frames * n) if sycl >= 0 else 3600,
+                zero_copy=zc, window=window)
+        finally:
+            if sycl >= 0:
+                self._gpu_vram.calibrate()
+                self._gpu_vram.release(booked, need, ops=n)
+        with self._shared_lock:
+            self._shared_streak = 0
+            self._shared_scored += n
+        if zc:
+            with self._zc_lock:
+                self._zc_streak = 0
+                self._zc_scored += n
+        if sycl >= 0:
+            self._sycl_scored_ok()
+        if hw:
+            self._hwdec_read_ok()
+        return scores
+
+    def _score_vmaf_shared(self, sycl: int, run: List[Tuple[Path, int]], ref_args: List[str],
+                           ref_vf: List[str], idx: int, timeout: int, zero_copy: bool,
+                           window: Tuple[int, int]) -> Dict[int, float]:
+        """One libvmaf process scoring every file of `run` (see _vmaf_cmd_shared)."""
+        outs = [(path, crf, self.probe_dir / f"score_{idx:05d}_{crf}.json") for path, crf in run]
+        for _, _, j in outs:
+            _unlink(j)          # see _score_vmaf_on: a stale log would parse as this run's
+        args = self._vmaf_cmd_shared(sycl, [(["-i", str(p)], j) for p, _, j in outs],
+                                     ref_args, ref_vf, None, zero_copy=zero_copy)
+        read = ("shared zero-copy score" if zero_copy else
+                "shared reference read" if "-hwaccel" in ref_args else "shared score read")
+        try:
+            self._run_read(args, timeout, read, window)
+            scores = {crf: parse_score(j, self.metric) for _, crf, j in outs}
+        except TranscodeError:
+            for _, _, j in outs:
+                _unlink(j)
+            raise
+        for _, crf, j in outs:
+            self._log(f"shot {idx:05d} crf {crf} {self.metric}={scores[crf]:.3f} (shared read)")
+            if not self.opt.keep_probes:
+                _unlink(j)
+        return scores
+
     def _score_pair(self, dist_args: List[str], ref_args: List[str],
                     ref_vf: List[str], idx: int, crf: int,
                     threads: Optional[int], frames: int,
@@ -4312,6 +4918,8 @@ class ShotEncoder:
         """
         if isinstance(err, CommandTimeout) or (self.cancel_flag and self.cancel_flag()):
             return False
+        if isinstance(err, GpuReset):
+            return True     # the reset, not the window or the decoder: no streak, scored again now
         with self._hwdec_lock:
             self._hwdec_bad.add((w0, w1))
             self._hwdec_streak += 1
@@ -4640,6 +5248,8 @@ class ShotEncoder:
         """
         if self.cancel_flag and self.cancel_flag():
             return False
+        if isinstance(err, GpuReset):
+            return True     # the reset, not the window or zero-copy: no streak, scored again now
         with self._zc_lock:
             self._zc_bad.add((w0, w1))
             self._zc_streak += 1
@@ -4719,6 +5329,14 @@ class ShotEncoder:
         if self._rebuilt:
             parts.append(f"{len(self._rebuilt)} window(s) read in software after a "
                          "graph rebuild")
+        if self._shared_scored or self._shared_fallbacks:
+            alone = (f", {self._shared_fallbacks} scored alone after a shared run failed"
+                     if self._shared_fallbacks else "")
+            parts.append(f"{self._shared_scored} score(s) from shared reads{alone}")
+        if self._reset_kills:
+            parts.append(f"{self._reset_kills} card command(s) killed by a GPU reset and run again")
+        if self._reset_redos:
+            parts.append(f"{self._reset_redos} kept card run(s) done again after a GPU reset")
         return "".join(f"; {p}" for p in parts)
 
     def _score_windows(self, w0: int, w1: int, idx: int, crf: int,
@@ -5006,6 +5624,14 @@ class ShotEncoder:
                 # rebuilt, which the CPU retry below would repeat with the
                 # same read. The caller reads the window in software instead.
                 raise
+            except GpuReset:
+                # killed for a GT reset (see GpuReset): scored again below at
+                # once, and no step towards retiring the device - the watcher
+                # keeps the card out for as long as the reset says
+                if self.cancel_flag and self.cancel_flag():
+                    raise
+                self._log(f"sycl scoring shot {idx:05d} crf {crf} killed by a GPU reset; "
+                          "scoring it on the CPU")
             except TranscodeError as e:
                 # Not just timeouts. E07 of Stranger Things died on
                 # "SYCL memcpy H2D: OUT_OF_DEVICE_MEMORY" followed by
@@ -5108,7 +5734,7 @@ class ShotEncoder:
         except GraphRebuilt:
             _unlink(out_json)       # one instance's log of part of the window
             raise
-        except CommandTimeout:
+        except (CommandTimeout, GpuReset):
             raise
         except TranscodeError as e:
             failed = TranscodeError(
@@ -5132,7 +5758,22 @@ class ShotEncoder:
     def _vmaf_cmd(self, sycl: int, dist_args: List[str], ref_args: List[str],
                   ref_vf: List[str], out_json: Path, threads: Optional[int],
                   zero_copy: bool = False) -> List[str]:
-        """The ffmpeg command behind one libvmaf run (see _score_vmaf_on).
+        """The ffmpeg command behind one libvmaf run (see _score_vmaf_on)."""
+        return self._vmaf_cmd_shared(sycl, [(dist_args, out_json)], ref_args, ref_vf,
+                                     threads, zero_copy=zero_copy)
+
+    def _vmaf_cmd_shared(self, sycl: int, dists: List[Tuple[List[str], Path]],
+                         ref_args: List[str], ref_vf: List[str],
+                         threads: Optional[int], zero_copy: bool = False) -> List[str]:
+        """The ffmpeg command behind one libvmaf run per (distorted input
+        args, log path) in `dists`, all against ONE read of the reference.
+
+        With one distorted input this is the plain command, byte for byte.
+        With more, the reference chain ends in split= and each copy meets one
+        distorted chain in its own libvmaf, whose output goes to its own null
+        muxer: one muxer for all of them would interleave the streams, and a
+        muxer waiting on one lagging stream while the others pile up is the
+        shape of the audio deadlock _VIDEO_ONLY_OUTPUT exists for.
 
         At -loglevel info: a graph rebuilt mid-run (see graph_rebuilt) and
         libvmaf_sycl's report of how it imported the surfaces are both INFO
@@ -5148,7 +5789,7 @@ class ShotEncoder:
         # a 26 point error, all of it in the direction of a lower CRF and a
         # bigger file. Frame periods are ~42ms, so "nearest" cannot mis-pick.
         opts = [f"model={self._model_cfg()}", "log_fmt=json",
-                f"log_path={out_json}", "shortest=1", "ts_sync_mode=nearest"]
+                "", "shortest=1", "ts_sync_mode=nearest"]       # [2]: each run's log_path
         feats = self._vmaf_features()
         if feats:
             # av1an's --probing-vmaf-features uses its own CLI syntax
@@ -5212,7 +5853,7 @@ class ShotEncoder:
             # rebases only re-time frames and run on surfaces unchanged.
             scorer = "libvmaf_sycl"
             hw = ["-init_hw_device", f"vaapi={self._ZC_DEVICE}:{_render_nodes()[0]}"]
-            dist_args = [*self._zc_input_args(), *dist_args]
+            dists = [([*self._zc_input_args(), *d], j) for d, j in dists]
             ref_args = [*self._zc_input_args(), *ref_args]
             lift = ["scale_vaapi=format=p010"] if self._zc_lift() else []
             dist_chain = ",".join((rebase, *lift))
@@ -5225,11 +5866,27 @@ class ShotEncoder:
             # subsampling re-times its output, and it is that output the ivf
             # holds.
             ref_chain = ",".join(f for f in (*ref_vf, rebase, scale, fmt) if f)
-        lavfi = (f"[0:v]{dist_chain}[dist];[1:v]{ref_chain}[ref];"
-                 f"[dist][ref]{scorer}={':'.join(opts)}")
+        def scorer_opts(out_json: Path) -> str:
+            o = list(opts)
+            o[2] = f"log_path={out_json}"
+            return ":".join(o)
+
+        n = len(dists)
+        inputs = [a for d, _ in dists for a in d] + ref_args
+        if n == 1:
+            lavfi = (f"[0:v]{dist_chain}[dist];[1:v]{ref_chain}[ref];"
+                     f"[dist][ref]{scorer}={scorer_opts(dists[0][1])}")
+            outputs = [*self._VIDEO_ONLY_OUTPUT, "-f", "null", "-"]
+        else:
+            parts = [f"[{k}:v]{dist_chain}[dist{k}]" for k in range(n)]
+            parts.append(f"[{n}:v]{ref_chain},split={n}" + "".join(f"[ref{k}]" for k in range(n)))
+            parts += [f"[dist{k}][ref{k}]{scorer}={scorer_opts(j)}[scored{k}]"
+                      for k, (_, j) in enumerate(dists)]
+            lavfi = ";".join(parts)
+            outputs = [a for k in range(n)
+                       for a in ("-map", f"[scored{k}]", *self._VIDEO_ONLY_OUTPUT, "-f", "null", "-")]
         return ([self.ffmpeg, "-hide_banner", "-loglevel", "info", "-nostats", "-y", *hw]
-                + dist_args + ref_args
-                + ["-lavfi", lavfi, *self._VIDEO_ONLY_OUTPUT, "-f", "null", "-"])
+                + inputs + ["-lavfi", lavfi, *outputs])
 
     # ---------- phase 3: per-shot CRF selection ----------
     def _crf_floor(self, grid_lo: int) -> float:
@@ -5364,6 +6021,29 @@ class ShotEncoder:
                            run_one=run_one, on_done=on_done, progress=progress,
                            max_conc=self._max_concurrency(len(todo) or 1),
                            ladder=ladder)
+            # P5 shots that finished just as a GT reset hit them, which the
+            # watcher reported only afterwards (see _card_redo)
+            hit = self._card_runs_hit(todo) if self._p5 else []
+            for _ in range(self._CARD_REDO_MAX - 1):
+                if not hit:
+                    break
+                logger.warning("optimizer: {} P5 shot(s) finished through a GPU reset ({}); "
+                               "encoding them again", len(hit), ", ".join(map(str, hit[:8])))
+                self._log(f"gpu reset: shots {hit} encoded again")
+                with self._shared_lock:
+                    self._reset_redos += len(hit)
+                for i in hit:
+                    if ivf_paths.pop(i, None) is not None:
+                        done_frames[0] -= shots[i][1] - shots[i][0]
+                self._schedule(hit, phase="encoding", cost=cost,
+                               run_one=run_one, on_done=on_done, progress=progress,
+                               max_conc=self._max_concurrency(len(hit)),
+                               ladder=ladder)
+                hit = self._card_runs_hit(hit)
+            if hit:
+                logger.warning("optimizer: P5 shot(s) {} went through a GPU reset on every "
+                               "try; kept as they are", hit)
+                self._log(f"gpu reset: shots {hit} kept after {self._CARD_REDO_MAX} tries")
         finally:
             stop.set()
         self._log_phase_memory("encoding", peak[0])
@@ -5386,6 +6066,66 @@ class ShotEncoder:
             f"{getattr(self, '_sched_budget', 0.0):.1f}GB budget{drift}{heavy}")
         if phase == "probing" and self._sycl_device() >= 0:
             self._mem_log(f"[vram] {phase}: {self._gpu_vram.summary()}")
+
+    # card work whose output is kept, hit by a GPU reset this many times in a
+    # row, fails as any failure would
+    _CARD_REDO_MAX = 3
+
+    def _card_redo(self, what: str, fn: Callable[[], Any]) -> Any:
+        """fn() - card work whose output is KEPT: a DV P5 shot's final encode,
+        a P5 shard - and again when a GT reset hit it.
+
+        A reset leaves the work on the card hanging, failing, or (on the media
+        engines) handing back wrong frames with rc=0 (b580 session 2026-12-05:
+        ~1400 vcs page faults in the 12-04 13:22 cascade; see
+        vaapi-decode-corrupt-under-compute). A probe only costs a CRF; these
+        go into the output. So a run killed for a reset (GpuReset), failed
+        with one during it, or finished with one already seen during it is
+        done again once the card is usable, up to _CARD_REDO_MAX runs. A reset
+        the watcher reports only after fn() returned is caught by the check
+        after the phase (_card_runs_hit)."""
+        if not gpuwatch.active():
+            return fn()
+        for attempt in range(1, self._CARD_REDO_MAX + 1):
+            t0 = time.time()
+            try:
+                result = fn()
+                at = gpuwatch.reset_since(t0)
+            except GpuReset as e:
+                at = e.at
+            except TranscodeError:
+                if self.cancel_flag and self.cancel_flag():
+                    raise
+                hit = gpuwatch.resets_between(t0)
+                if not hit:
+                    raise
+                at = hit[0]
+            if at is None:
+                return result
+            if attempt == self._CARD_REDO_MAX:
+                raise TranscodeError(f"{what}: hit by a GPU reset {attempt} times in a row "
+                                     f"(the last at {gpuwatch.when(at)})")
+            with self._shared_lock:
+                self._reset_redos += 1
+            logger.warning("optimizer: {} ran through the GPU reset at {}; doing it again",
+                           what, gpuwatch.when(at))
+            self._log(f"gpu reset at {gpuwatch.when(at)}: {what} done again")
+            try:
+                gpuwatch.wait_usable(self.cancel_flag, what, who="optimizer")
+            except InterruptedError as e:
+                raise TranscodeError("Job cancelled by user") from e
+        raise AssertionError("unreachable")
+
+    def _card_runs_hit(self, idxs: List[int]) -> List[int]:
+        """The shots of `idxs` whose final encode ran on the card through a GT
+        reset the watcher had not reported yet when it finished (see
+        _card_redo)."""
+        runs = {i: self._card_runs[i] for i in idxs if i in self._card_runs}
+        if not runs:
+            return []
+        resets = gpuwatch.resets_between(min(a for a, _ in runs.values()),
+                                         max(b for _, b in runs.values()) + 1.0)
+        return sorted(i for i, (a, b) in runs.items() if any(a < t <= b + 1.0 for t in resets))
 
     def _encode_shot(self, idx: int, s0: int, s1: int, crf: float, lp: int,
                      slot: int = -1, threads: int = 0) -> Path:
@@ -5420,7 +6160,17 @@ class ShotEncoder:
             args += ["-g", str(self.video.keyint), "-keyint_min", str(self.video.keyint)]
         args += ["-svtav1-params", ":".join(f"{k}={v}" for k, v in svt.items())]
         args += ["-pix_fmt", self._pix_fmt(), "-f", "ivf", str(dst)]
-        self._note_svt_version(self._run(args, timeout=7200))
+        if self._p5 and gpuwatch.active():
+            # libplacebo applies the RPU on the card (see _card_redo)
+            def run() -> str:
+                t0 = time.time()
+                try:
+                    return self._run(args, timeout=7200)
+                finally:
+                    self._card_runs[idx] = (t0, time.time())
+            self._note_svt_version(self._card_redo(f"shot {idx}'s final encode", run))
+        else:
+            self._note_svt_version(self._run(args, timeout=7200))
         if not dst.exists() or dst.stat().st_size == 0:
             raise TranscodeError(f"shot {idx} produced no output")
         self._assert_shot_length(idx, dst, s1 - s0)

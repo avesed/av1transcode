@@ -58,7 +58,7 @@ def dir_of(settings, jid: str) -> Path:
 # settings that say how fast or where the work runs, or what the steps after the shot encodes do (which always run
 # again), not what a kept step made: changing one during a pause keeps the progress
 _SCHEDULING = {
-    "optimizer": {"probe_cpu_charge", "vmaf_threads", "probe_workers", "encode_workers", "encode_threads",
+    "optimizer": {"probe_cpu_charge", "probe_shared_reads", "vmaf_threads", "probe_workers", "encode_workers", "encode_threads",
                   "vmaf_sycl_workers", "gpu_vram_budget_mb", "gpu_watch", "gpu_watch_kernel_log", "gpu_watch_test_s",
                   "probe_dataset", "keep_probes", "verify_shots", "drop_empty_subtitles", "ass_srt_companion"},
     "grain": {"url", "timeout_hours", "keep_intermediate"},

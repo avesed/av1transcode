@@ -668,6 +668,12 @@
   <div class="def__body"><p>每个正式编码实例用 taskset 钉住的核数（只管正式编码，不管探测）。0（推荐）= 不钉核。按 N 个实例切死的核段在实例更少时会闲置核（实测慢 5%）；只有容器不许碰没分给它的核时才钉。SVT-AV1 在 4K 下会自发 80+ 线程且无视 <code>-threads</code>，所以只能用 taskset 钉；此值<b>不降低单实例内存</b>，也不决定并发数，并发仍由预算准入决定。钉的时候按槽位依次切核段，实例数 × N 超过可用核数时会绕回、和别的实例重叠；N 不小于可用核数时不钉。</p>
     <p class="def__foot"><a class="def__link" href="/static/settings.html#f-encode_threads">去设置页 ›</a></p></div>
 </div>
+<div class="def" id="p-probe_shared_reads">
+  <h4 class="def__name"><code>probe_shared_reads</code> <span class="tag adv">进阶</span></h4>
+  <p class="def__dflt">默认 <code>true</code></p>
+  <div class="def__body"><p>同一个镜头里同时定下来的几次探测（预测起点两侧的两次、普通路径开头的几个种子、卡上探测的两档）放进一个 ffmpeg 进程打分：参考窗口只打开、定位、预滚、解码一次，用 <code>split</code> 分给每个探测各一个 libvmaf。帧和配对方式与逐个打分相同，所以分数一致；零拷贝、SYCL、CPU、DV P5 分片几条读取路径都适用。合并的那次失败（超时、显卡出错、滤镜图重建）就把这几个探测逐个照常重打，原有的退回和计数照旧；连续失败 3 次，本作业不再合并。显存按探测个数预订。<code>false</code> = 逐个打分。</p>
+    <p class="def__foot"><a class="def__link" href="/static/settings.html#f-probe_shared_reads">去设置页 ›</a></p></div>
+</div>
 <div class="def" id="p-probe_cpu_charge">
   <h4 class="def__name"><code>probe_cpu_charge</code> <span class="tag adv">进阶</span></h4>
   <p class="def__dflt">默认 1.0</p>
@@ -1109,6 +1115,12 @@
   <h3 class="def__name"><code>prefetch_denoise</code></h3>
   <p class="def__dflt">配置段 <code>workers</code> · 默认 <code>false</code></p>
   <div class="def__body"><p>要降噪的下一集也在当前集编码时提前降噪，再在降噪结果上切镜头（见上面「并行处理」）。要 <code>prefetch_next</code> 开着、<code>concurrency</code> 为 1、工作盘空闲至少 50 GB。</p>
+    <p class="def__foot"><a class="def__link" href="/static/settings.html#sec-workers">去设置页 ›</a></p></div>
+</div>
+<div class="def" id="c-workers-prefetch_cards">
+  <h3 class="def__name"><code>prefetch_cards</code></h3>
+  <p class="def__dflt">配置段 <code>workers</code> · 默认 <code>true</code></p>
+  <div class="def__body"><p>探测用 <code>qsv+svt</code> 时，下一集提前切好镜头后，接着把每个镜头的两次卡上探测（编码 + 打分）也做掉，结果按源文件、镜头、探测窗口和打分设置存进 <code>prefetch/</code>；下一集的探测阶段逐个镜头取用，对不上的镜头照常自己做。卡上探测不依赖探测阶段学到的任何东西（拟合线只决定 SVT 探测从哪开始），所以提前做只改变时间，不改变结果。只在当前集还在编码阶段时做：当前集一进入校验或收尾就停，已做完的保留。最多同时 2 个镜头，最多占 3000 MB 显存。要 <code>prefetch_next</code> 开着、<code>concurrency</code> 为 1。</p>
     <p class="def__foot"><a class="def__link" href="/static/settings.html#sec-workers">去设置页 ›</a></p></div>
 </div>
 <div class="def" id="c-workers-grain_parallel">

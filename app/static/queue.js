@@ -211,6 +211,7 @@
   // and the running job's 合成 sat at 0% behind it with no word why.
   const PF_STAGE = {
     analyzing: "读源信息", rpu: "提取 RPU", grain_analyse: "噪点分析", denoising: "降噪", scenedetect: "分镜",
+    card_probes: "卡上探测",
   };
 
   // POST /api/queue/pause: no job starts, the running ones finish; kept
@@ -233,6 +234,10 @@
         if (why) return `降噪${why}`;
         return x.frames ? `降噪（${fmtNum(x.frames)} 帧，${fmtDuration(x.seconds)}）` : "降噪";
       case "scenedetect": return why ? `分镜${why}` : x.denoised ? "分镜（在降噪结果上）" : "分镜";
+      case "card_probes":
+        if (x.skipped === "busy") return "卡上探测：当前集已离开编码阶段，开始时自己做";
+        if (why) return `卡上探测${why}`;
+        return x.of ? `卡上探测（${fmtNum(x.shots)} / ${fmtNum(x.of)} 个镜头）` : "卡上探测";
       default: return x.stage;
     }
   }
@@ -241,7 +246,8 @@
   function pfShort(c) {
     if (c.state === "running") {
       const name = PF_STAGE[c.stage] || "准备";
-      return c.stage === "denoising" ? `提前降噪 ${Math.floor(c.progress || 0)}%` : `提前${name}`;
+      if (c.stage === "denoising" || c.stage === "card_probes") return `提前${name} ${Math.floor(c.progress || 0)}%`;
+      return `提前${name}`;
     }
     if (c.state === "ready") return c.steps.some((x) => !x.skipped) ? "已提前准备" : "";
     return c.state === "failed" ? "提前准备出错" : "提前准备中途停了";

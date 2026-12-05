@@ -82,6 +82,7 @@ const OPT_GROUPS = [
     F("probe_workers", "并行探测数", "0 = 按内存自动。", { min: 0, max: 256 }),
     F("encode_workers", "并行正式编码数", "0 = 按内存自动；每个 4K 实例持有几 GB 帧池。", { min: 0, max: 128 }),
     F("encode_threads", "每个编码实例的核数", "0（推荐）= 不钉核；只有容器不许碰没分给它的核时才设。", { min: 0, max: 512 }),
+    F("probe_shared_reads", "合并读取参考", "同一镜头同时定下来的几次探测共用一次参考读取、在一个进程里打分。分数不变，失败就逐个重打。", { type: "bool" }),
     F("probe_cpu_charge", "探测的 CPU 计费", "探测按 lp 的几成计入 CPU 预算，1.0 = 满额；调低放更多并发，代价是余量。", { step: 0.05, min: 0.1, max: 1 }),
   ]},
   { id: "grp-subs", name: "字幕", note: "最后一步把源的音轨/字幕复用进输出时，对字幕做的三件事", fields: [
