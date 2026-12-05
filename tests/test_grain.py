@@ -821,6 +821,12 @@ class _Watch:
         ok = self.answers.pop(0) if self.answers else True
         return (ok, "" if ok else "kernel: reset started")
 
+    def reset_since(self, t0):
+        return None
+
+    def resets_between(self, t0, t1, settle=3.0):
+        return []                     # down, but no GT reset: the step is not run again for one
+
 
 def test_a_step_waits_for_the_gpu_and_runs_again_when_it_goes_down(settings, service, holey_source, monkeypatch,
                                                                      tmp_path):
